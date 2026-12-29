@@ -1,0 +1,33 @@
+[package]
+name = "pbcleaner"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+description = "Project-aware developer cache inventory for Windows"
+publish = false
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu", "glow", "accesskit", "x11", "wayland"] }
+egui_extras = "0.33.3"
+rfd = "0.15.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8.23"
+rusqlite = { version = "0.37", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+glob = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
