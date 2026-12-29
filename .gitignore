@@ -1,0 +1,8 @@
+/target/
+/dist/
+/.local/
+/reports/
+*.log
+*.dmp
+Thumbs.db
+Desktop.ini
