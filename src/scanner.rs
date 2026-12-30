@@ -40,9 +40,9 @@ fn emit(sender: Option<&SyncSender<ScanEvent>>, event: ScanEvent) {
     }
 }
 
-fn read_small(path: &Path) -> Option<String> {
+pub(crate) fn read_small(path: &Path) -> Option<String> {
     let metadata = platform::plain_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
         return None;
     }
     let mut options = fs::OpenOptions::new();
@@ -57,8 +57,10 @@ fn read_small(path: &Path) -> Option<String> {
         return None;
     }
     let mut text = String::new();
-    file.take(1024 * 1024 + 1).read_to_string(&mut text).ok()?;
-    if text.len() > 1024 * 1024 {
+    file.take(16 * 1024 * 1024 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > 16 * 1024 * 1024 {
         None
     } else {
         Some(text)
@@ -259,7 +261,7 @@ fn detect_project(path: &Path, entries: &[String]) -> Option<Project> {
         }
     }
     let (git_common_dir, branch, git_activity) = git_metadata(path);
-    Some(Project {
+    let mut project = Project {
         id: platform::stable_id(path),
         name,
         path: path.into(),
@@ -273,7 +275,9 @@ fn detect_project(path: &Path, entries: &[String]) -> Option<Project> {
         dependencies,
         source: Measurement::default(),
         notices,
-    })
+    };
+    crate::analysis::prepare(&mut project);
+    Some(project)
 }
 
 fn cargo_output(project: &Project) -> (PathBuf, String) {
@@ -363,6 +367,13 @@ fn resources_for_project(
             raw = workspace.join("target");
             evidence = "Общий output объявленного Cargo workspace; один физический ресурс для нескольких пакетов".into();
         }
+        if rule.ecosystem == "Gradle"
+            && rule.name == "build"
+            && let Some((custom, why)) = crate::analysis::output_override(project)
+        {
+            raw = custom;
+            evidence = why;
+        }
         if raw.symlink_metadata().is_err() {
             continue;
         }
@@ -371,12 +382,19 @@ fn resources_for_project(
         {
             continue;
         }
-        let plain = platform::plain_metadata(&raw).is_ok_and(|m| m.is_dir());
-        let path = if plain {
-            platform::normalized(&raw)
-        } else {
-            raw.clone()
-        };
+        let resolved = platform::resolve_directory(&raw);
+        let plain = resolved.is_ok();
+        let path = resolved.unwrap_or_else(|_| raw.clone());
+        if raw != path && fs::symlink_metadata(&raw).is_ok_and(|m| platform::is_redirected(&m)) {
+            report.analysis.edges.push(Relation {
+                from: project.id.clone(),
+                to: platform::stable_id(&path),
+                kind: "Путь сборки через ссылку".into(),
+                evidence: format!("{} → {}", raw.display(), path.display()),
+                source: raw.clone(),
+                ..Default::default()
+            });
+        }
         let allowed = plain && in_scope(&path, roots, caches, excluded);
         add_resource(
             &mut report.resources,
@@ -483,7 +501,7 @@ fn measure(
     path: &Path,
     source: bool,
     excluded: &[PathBuf],
-    boundaries: &[PathBuf],
+    boundaries: &HashSet<PathBuf>,
     cancel: &AtomicBool,
     metrics: &Metrics,
     sender: Option<&SyncSender<ScanEvent>>,
@@ -498,16 +516,33 @@ fn measure(
         result.errors = 1;
         return result;
     }
-    let mut stack = vec![(path.to_path_buf(), 0usize)];
+    let mut walker = walkdir::WalkDir::new(path).follow_links(false).into_iter();
     let mut last_update = Instant::now();
-    while let Some((current, depth)) = stack.pop() {
+    while let Some(entry) = walker.next() {
         if cancel.load(Ordering::Relaxed) {
             result.complete = false;
             break;
         }
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                result.errors += 1;
+                result.complete = false;
+                continue;
+            }
+        };
+        let current = entry.path().to_path_buf();
         if excluded.iter().any(|p| current.starts_with(p))
             || (current != path && boundaries.contains(&current))
+            || (source
+                && current != path
+                && current
+                    .file_name()
+                    .is_some_and(|n| catalog::skip_discovery(&n.to_string_lossy())))
         {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
             continue;
         }
         let metadata = match fs::symlink_metadata(&current) {
@@ -519,6 +554,26 @@ fn measure(
             }
         };
         if platform::is_redirected(&metadata) || platform::is_placeholder(&metadata) {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            if result.issues.len() < 100 {
+                result.issues.push(Coverage { path: current.clone(), reason: "Ссылка / облачный placeholder внутри измеряемого дерева: размер цели не включён".into(), incomplete: true });
+            }
+            if !source
+                && !platform::is_placeholder(&metadata)
+                && result.links.len() < 100
+                && let Ok(target) = platform::resolve_directory(&current)
+            {
+                result.links.push(Relation {
+                    from: platform::stable_id(path),
+                    to: platform::stable_id(&target),
+                    kind: "Ссылка внутри ресурса".into(),
+                    evidence: target.display().to_string(),
+                    source: current.clone(),
+                    ..Default::default()
+                });
+            }
             result.skipped += 1;
             result.complete = false;
             continue;
@@ -529,6 +584,11 @@ fn measure(
             metrics.files.fetch_add(1, Ordering::Relaxed);
             result.last_modified = result.last_modified.max(modified(&metadata));
             if !source {
+                crate::analysis::add_part(
+                    &mut result.parts,
+                    current.strip_prefix(path).unwrap_or(&current),
+                    metadata.len(),
+                );
                 if let Some(identity) = platform::identity(&current) {
                     if metrics
                         .identities
@@ -555,34 +615,6 @@ fn measure(
                         .review_paths
                         .push(current.strip_prefix(path).unwrap_or(&current).into());
                 }
-            }
-        } else if metadata.is_dir() {
-            if source && depth > 64 {
-                result.skipped += 1;
-                result.complete = false;
-                continue;
-            }
-            if source
-                && current != path
-                && current
-                    .file_name()
-                    .is_some_and(|name| catalog::skip_discovery(&name.to_string_lossy()))
-            {
-                continue;
-            }
-            if let Ok(entries) = fs::read_dir(&current) {
-                for entry in entries {
-                    match entry {
-                        Ok(e) => stack.push((e.path(), depth + 1)),
-                        Err(_) => {
-                            result.errors += 1;
-                            result.complete = false;
-                        }
-                    }
-                }
-            } else {
-                result.errors += 1;
-                result.complete = false;
             }
         }
         if last_update.elapsed().as_millis() >= 250 {
@@ -612,6 +644,18 @@ pub fn scan(
         report.finished = now();
         return report;
     }
+    let mut effective = settings.clone();
+    for cache in catalog::available_caches() {
+        if !effective.caches.iter().any(|c| c.path == cache.path) {
+            effective.caches.push(cache);
+        }
+    }
+    for cache in &mut effective.caches {
+        if settings.roots.iter().any(|r| cache.path.starts_with(r)) {
+            cache.enabled = true;
+        }
+    }
+    let settings = &effective;
     let mut roots = vec![];
     let mut queue = VecDeque::new();
     let excluded: Vec<PathBuf> = settings
@@ -647,149 +691,266 @@ pub fn scan(
         .filter(|c| c.enabled)
         .map(|c| platform::normalized(&c.path))
         .collect();
-    report.scope = serde_json::to_string(&(
-        roots.clone(),
-        caches.clone(),
-        excluded.clone(),
-        settings.max_depth,
-        1u32,
-    ))
-    .unwrap_or_default();
+    report.scope = serde_json::to_string(&(roots.clone(), caches.clone(), excluded.clone(), 4u32))
+        .unwrap_or_default();
+    let mut discovered_caches = vec![];
+    let mut output_boundaries = HashSet::new();
+    let mut project_by_path = std::collections::HashMap::new();
     let mut seen = HashSet::new();
     let mut last_progress = Instant::now();
-    while let Some((path, depth)) = queue.pop_front() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if excluded.iter().any(|p| path.starts_with(p)) {
-            continue;
-        }
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => {
-                warn(&mut report, format!("{}: нет доступа", path.display()));
-                continue;
-            }
-        };
-        if platform::is_redirected(&metadata) || platform::is_placeholder(&metadata) {
-            warn(
-                &mut report,
-                format!("{}: ссылка/placeholder пропущены", path.display()),
-            );
-            continue;
-        }
-        let id = platform::stable_id(&path);
-        if !seen.insert(id) {
-            continue;
-        }
-        let listing = match fs::read_dir(&path) {
-            Ok(l) => l,
-            Err(_) => {
-                warn(
-                    &mut report,
-                    format!("{}: невозможно прочитать папку", path.display()),
-                );
-                continue;
-            }
-        };
-        let mut children = vec![];
-        let mut names = vec![];
-        for entry in listing {
+    while let Some((root, _)) = queue.pop_front() {
+        let mut walker = walkdir::WalkDir::new(&root).follow_links(false).into_iter();
+        while let Some(entry) = walker.next() {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            match entry {
-                Ok(entry) => {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    names.push(name.clone());
-                    if entry
-                        .file_type()
-                        .is_ok_and(|t| t.is_dir() || t.is_symlink())
-                        && !catalog::skip_discovery(&name)
-                    {
-                        children.push(entry.path());
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    let p = e.path().unwrap_or(&root);
+                    report.record_coverage(p, &format!("Нет доступа: {e}"), true);
+                    continue;
+                }
+            };
+            if entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path().to_path_buf();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    report.record_coverage(&path, &e.to_string(), true);
+                    continue;
+                }
+            };
+            if !metadata.is_dir() && !platform::is_redirected(&metadata) {
+                continue;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if excluded.iter().any(|p| path.starts_with(p)) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                report.record_coverage(&path, "Исключение пользователя", false);
+                continue;
+            }
+            if platform::is_placeholder(&metadata) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                report.record_coverage(
+                    &path,
+                    "Облачный placeholder: содержимое не загружалось",
+                    true,
+                );
+                continue;
+            }
+            if platform::is_redirected(&metadata) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                match platform::resolve_directory(&path) {
+                    Ok(target) if in_scope(&target, &roots, &caches, &excluded) => {
+                        report.record_coverage(
+                            &path,
+                            &format!("Ссылка → {}; цель проверяется один раз", target.display()),
+                            false,
+                        );
+                        report.analysis.edges.push(Relation {
+                            from: format!("path:{}", path.display()),
+                            to: platform::stable_id(&target),
+                            kind: "Ссылка файловой системы".into(),
+                            evidence: target.display().to_string(),
+                            source: path,
+                            ..Default::default()
+                        });
+                        queue.push_back((target, 0));
+                    }
+                    Ok(target) => report.record_coverage(
+                        &path,
+                        &format!("Цель вне выбранной области: {}", target.display()),
+                        true,
+                    ),
+                    Err(e) => {
+                        report.record_coverage(&path, &format!("Ссылка не разрешена: {e}"), true)
                     }
                 }
-                Err(_) => warn(
-                    &mut report,
-                    format!("{}: частичное перечисление", path.display()),
-                ),
+                continue;
+            }
+            let Some(id) = platform::identity(&path) else {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                report.record_coverage(
+                    &path,
+                    "Нет физического ID: пропуск для предотвращения циклов",
+                    true,
+                );
+                continue;
+            };
+            if !seen.insert(id) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                report.analysis.repeated += 1;
+                continue;
+            }
+            report.analysis.directories += 1;
+            if path != root
+                && (matches!(
+                    name.as_ref(),
+                    ".git"
+                        | ".svn"
+                        | ".hg"
+                        | ".idea"
+                        | ".vs"
+                        | "$Recycle.Bin"
+                        | "System Volume Information"
+                ) || crate::analysis::private_tree(&path))
+            {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                report.record_coverage(
+                    &path,
+                    "Служебное/пользовательское состояние: исключено из поиска проектов",
+                    false,
+                );
+                continue;
+            }
+            if let Some(cache) = catalog::discover_cache(&path) {
+                discovered_caches.push(cache);
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                report.record_coverage(
+                    &path,
+                    "Распознано хранилище инструмента: измеряется отдельно",
+                    false,
+                );
+                continue;
+            }
+            if output_boundaries.contains(&path) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+            if caches.contains(&path) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                report.record_coverage(&path, "Кэш измеряется отдельно", false);
+                continue;
+            }
+            let markers: Vec<String> = match fs::read_dir(&path) {
+                Ok(entries) => entries
+                    .filter_map(Result::ok)
+                    .filter_map(|e| {
+                        let name = e.file_name();
+                        let name = name.to_string_lossy();
+                        matches!(
+                            name.as_ref(),
+                            "Cargo.toml"
+                                | "package.json"
+                                | "pyproject.toml"
+                                | "requirements.txt"
+                                | "setup.py"
+                                | "setup.cfg"
+                                | "Pipfile"
+                                | "build.gradle"
+                                | "build.gradle.kts"
+                                | "settings.gradle"
+                                | "settings.gradle.kts"
+                                | ".git"
+                                | "pnpm-workspace.yaml"
+                        )
+                        .then(|| name.to_string())
+                    })
+                    .collect(),
+                Err(e) => {
+                    if entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    report.record_coverage(&path, &format!("Нет доступа: {e}"), true);
+                    continue;
+                }
+            };
+            if let Some(project) = detect_project(&path, &markers) {
+                if project.ecosystems.iter().any(|e| e == "Rust") {
+                    output_boundaries.insert(platform::normalized(&cargo_output(&project).0));
+                }
+                if let Some((output, _)) = crate::analysis::output_override(&project) {
+                    output_boundaries.insert(platform::normalized(&output));
+                }
+                project_by_path.insert(project.path.clone(), report.projects.len());
+                emit(sender, ScanEvent::Project(project.clone()));
+                report.projects.push(project);
+            }
+            let parent = path
+                .ancestors()
+                .skip(1)
+                .find_map(|p| project_by_path.get(p).map(|i| &report.projects[*i]));
+            let rule = catalog::ARTIFACTS.iter().find(|r| {
+                r.name == name
+                    && parent.is_some_and(|p| p.ecosystems.iter().any(|e| e == r.ecosystem))
+                    && r.inside_marker.is_none_or(|m| path.join(m).is_file())
+            });
+            let orphan = name == "node_modules"
+                || path.join("pyvenv.cfg").is_file()
+                || (name == "target" && path.join(".rustc_info.json").is_file());
+            if orphan
+                && (rule.is_none()
+                    || !parent.is_some_and(|p| path.parent() == Some(p.path.as_path())))
+            {
+                add_resource(&mut report.resources, Resource { id: platform::stable_id(&path), path: path.clone(), name: name.to_string(), ecosystem: "Не определена".into(), kind: ResourceKind::Unverified, owners: vec![], potential_consumers: vec![], protection_scope: vec![], evidence: "Характерная структура хранилища; проект-владелец не установлен. Требуется ручная связь.".into(), source_url: catalog::KONDO.into(), in_scope: true, measurement: Measurement::default() });
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+            } else if let Some(rule) = rule {
+                if rule.name == "__pycache__" {
+                    let owner = parent.unwrap().id.clone();
+                    add_resource(
+                        &mut report.resources,
+                        Resource {
+                            id: platform::stable_id(&path),
+                            path: path.clone(),
+                            name: rule.name.into(),
+                            ecosystem: rule.ecosystem.into(),
+                            kind: rule.kind,
+                            owners: vec![owner],
+                            potential_consumers: vec![],
+                            protection_scope: vec![],
+                            evidence: "Python bytecode под ближайшим проектом; purgeit pythonRules"
+                                .into(),
+                            source_url: rule.source.into(),
+                            in_scope: true,
+                            measurement: Measurement::default(),
+                        },
+                    );
+                    if entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                } else if parent.is_some_and(|p| path.parent() == Some(p.path.as_path()))
+                    && entry.file_type().is_dir()
+                {
+                    walker.skip_current_dir();
+                }
+            }
+            if last_progress.elapsed().as_millis() >= 200 {
+                emit(
+                    sender,
+                    ScanEvent::Progress {
+                        phase: "Полный поиск проектов",
+                        current: path,
+                        files: report.analysis.directories,
+                    },
+                );
+                last_progress = Instant::now();
             }
         }
-        if let Some(project) = detect_project(&path, &names) {
-            emit(sender, ScanEvent::Project(project.clone()));
-            report.projects.push(project);
-        }
-        let local_project = report.projects.iter().find(|p| p.path == path);
-        children.retain(|child| {
-            let name = child.file_name().unwrap_or_default().to_string_lossy();
-            !local_project.is_some_and(|project| {
-                catalog::ARTIFACTS.iter().any(|rule| {
-                    rule.name == name
-                        && project.ecosystems.iter().any(|e| e == rule.ecosystem)
-                        && rule.inside_marker.is_none_or(|m| {
-                            platform::plain_metadata(&child.join(m)).is_ok_and(|m| m.is_file())
-                        })
-                })
-            })
-        });
-        if names.iter().any(|n| n == "__pycache__")
-            && let Some(owner) = report
-                .projects
-                .iter()
-                .filter(|p| path.starts_with(&p.path) && p.ecosystems.iter().any(|e| e == "Python"))
-                .max_by_key(|p| p.path.components().count())
-                .map(|p| p.id.clone())
-        {
-            let raw = path.join("__pycache__");
-            let plain = platform::plain_metadata(&raw).is_ok_and(|m| m.is_dir());
-            let actual = if plain {
-                platform::normalized(&raw)
-            } else {
-                raw
-            };
-            let resource = Resource {
-                id: platform::stable_id(&actual),
-                name: "__pycache__".into(),
-                path: actual.clone(),
-                ecosystem: "Python".into(),
-                kind: ResourceKind::Bytecode,
-                owners: vec![owner],
-                potential_consumers: vec![],
-                protection_scope: vec![],
-                evidence: "Python bytecode под ближайшим проектом Python; purgeit pythonRules"
-                    .into(),
-                source_url: catalog::PYTHON.into(),
-                in_scope: plain && in_scope(&actual, &roots, &caches, &excluded),
-                measurement: Measurement::default(),
-            };
-            add_resource(&mut report.resources, resource);
-            children.retain(|p| p.file_name().is_none_or(|n| n != "__pycache__"));
-        }
-        if depth < settings.max_depth {
-            for child in children {
-                queue.push_back((child, depth + 1));
-            }
-        } else if !children.is_empty() {
-            warn(
-                &mut report,
-                format!(
-                    "{}: достигнута глубина {}",
-                    path.display(),
-                    settings.max_depth
-                ),
-            );
-        }
-        if last_progress.elapsed().as_millis() >= 200 {
-            emit(
-                sender,
-                ScanEvent::Progress {
-                    phase: "Поиск проектов",
-                    current: path,
-                    files: 0,
-                },
-            );
-            last_progress = Instant::now();
+        if cancel.load(Ordering::Relaxed) {
+            break;
         }
     }
     relate_projects(&mut report.projects);
@@ -810,7 +971,12 @@ pub fn scan(
             &excluded,
         );
     }
-    for cache in settings.caches.iter().filter(|c| c.enabled) {
+    for cache in settings
+        .caches
+        .iter()
+        .filter(|c| c.enabled)
+        .chain(discovered_caches.iter())
+    {
         if !platform::local_path(&cache.path) {
             warn(
                 &mut report,
@@ -851,12 +1017,7 @@ pub fn scan(
                     ResourceKind::Unverified
                 },
                 owners: vec![],
-                potential_consumers: report
-                    .projects
-                    .iter()
-                    .filter(|p| p.ecosystems.contains(&cache.ecosystem))
-                    .map(|p| p.id.clone())
-                    .collect(),
+                potential_consumers: vec![],
                 protection_scope: vec![],
                 evidence: cache.explanation.clone(),
                 source_url: cache.source_url.clone(),
@@ -888,7 +1049,7 @@ pub fn scan(
             jobs.push(Job::Resource(i));
         }
     }
-    let boundaries: Vec<PathBuf> = report
+    let boundaries: HashSet<PathBuf> = report
         .projects
         .iter()
         .map(|p| p.path.clone())
@@ -963,6 +1124,15 @@ pub fn scan(
             JobResult::Resource(i, value) => report.resources[i].measurement = value,
         }
     }
+    emit(
+        sender,
+        ScanEvent::Progress {
+            phase: "Связи, lockfile и Git",
+            current: PathBuf::new(),
+            files: metrics.files.load(Ordering::Relaxed),
+        },
+    );
+    crate::analysis::enrich(&mut report, settings, &cancel);
     report.visited_files = metrics.files.load(Ordering::Relaxed);
     report.unique_resource_bytes = metrics.unique_bytes.load(Ordering::Relaxed);
     report.identity_unknown = metrics.unknown.load(Ordering::Relaxed);

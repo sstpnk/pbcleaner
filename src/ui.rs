@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
-use egui_extras::{Column, TableBuilder};
+mod stage;
+use pbcleaner::analysis;
 use pbcleaner::{
     catalog,
     model::*,
@@ -21,6 +22,27 @@ use std::{
 const ACCENT: Color32 = Color32::from_rgb(0, 111, 101);
 const MUTED: Color32 = Color32::from_rgb(100, 116, 128);
 const AMBER: Color32 = Color32::from_rgb(159, 92, 12);
+fn muted(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(165, 181, 190)
+    } else {
+        MUTED
+    }
+}
+fn accent(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(98, 212, 186)
+    } else {
+        ACCENT
+    }
+}
+fn warning_color(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(244, 189, 104)
+    } else {
+        AMBER
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -30,6 +52,8 @@ enum Page {
     Plan,
     History,
     Settings,
+    Growth,
+    Coverage,
 }
 #[derive(Clone, Copy)]
 enum FolderPurpose {
@@ -63,6 +87,8 @@ struct App {
     protected_only: bool,
     old_only: bool,
     largest_first: bool,
+    unassigned_only: bool,
+    with_resources: bool,
     phase: String,
     current: PathBuf,
     files: u64,
@@ -72,6 +98,8 @@ struct App {
     start_scan: bool,
     first_frame: bool,
     accessibility: bool,
+    part_plan: std::collections::BTreeMap<String, BTreeSet<String>>,
+    last_scan: std::time::Instant,
 }
 
 impl App {
@@ -120,13 +148,44 @@ impl App {
             light_visuals()
         });
         startup_trace(&directory, "Application initialized");
+        if config_error.is_none()
+            && let (Some(store), Some(current)) = (&store, &previous)
+        {
+            match store
+                .migrate_settings(&mut settings, current)
+                .and_then(|changed| {
+                    if changed {
+                        store.save_settings(&settings)
+                    } else {
+                        Ok(())
+                    }
+                }) {
+                Ok(()) => {}
+                Err(e) => {
+                    error = Some((
+                        format!("Не удалось перенести пользовательские привязки: {e}"),
+                        true,
+                    ))
+                }
+            }
+        }
+        let comparison = store.as_ref().and_then(|s| {
+            s.history()
+                .ok()
+                .and_then(|h| h.into_iter().find(|e| e.status != "Отменено"))
+                .and_then(|entry| {
+                    previous
+                        .as_ref()
+                        .and_then(|r| s.baseline_before(r, entry.id).ok().flatten())
+                })
+        });
         Self {
             settings,
             store,
             data_directory: directory,
             config_error,
             report: previous.clone().unwrap_or_default(),
-            previous,
+            previous: comparison,
             history,
             scan_receiver: None,
             dialog_receiver: None,
@@ -141,6 +200,8 @@ impl App {
             protected_only: false,
             old_only: false,
             largest_first: true,
+            unassigned_only: false,
+            with_resources: true,
             phase: String::new(),
             current: PathBuf::new(),
             files: 0,
@@ -150,6 +211,8 @@ impl App {
             start_scan: scan,
             first_frame: true,
             accessibility,
+            part_plan: Default::default(),
+            last_scan: std::time::Instant::now(),
         }
     }
 
@@ -176,7 +239,8 @@ impl App {
         if self.settings.roots.is_empty() && !self.settings.caches.iter().any(|c| c.enabled) {
             self.page = Page::Settings;
             self.message = Some((
-                "Добавьте папку проектов или включите конкретный источник кэша.".into(),
+                "Выберите диск для проверки. При необходимости можно задать отдельную папку."
+                    .into(),
                 false,
             ));
             return;
@@ -188,6 +252,7 @@ impl App {
         };
         self.report = ScanReport::default();
         self.plan.clear();
+        self.part_plan.clear();
         self.running = true;
         self.files = 0;
         self.phase = "Поиск проектов".into();
@@ -243,11 +308,29 @@ impl App {
                     current,
                     files,
                 } => {
+                    if phase.contains("поиск") {
+                        self.report.analysis.directories = files;
+                    } else {
+                        self.report.visited_files = files;
+                    }
                     self.phase = phase.into();
                     self.current = current;
                     self.files = files;
                 }
                 ScanEvent::Finished(report) => {
+                    self.last_scan = std::time::Instant::now();
+                    let migrated = self
+                        .store
+                        .as_ref()
+                        .map(|s| s.migrate_settings(&mut self.settings, &report));
+                    match migrated {
+                        Some(Ok(true)) => self.persist(),
+                        Some(Err(e)) => self.message = Some((e, true)),
+                        _ => {}
+                    }
+                    if let Some(store) = &self.store {
+                        self.previous = store.baseline(&report).ok().flatten();
+                    }
                     self.running = false;
                     self.files = report.visited_files;
                     if let Some(store) = self.store.as_mut() {
@@ -375,13 +458,24 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.add_space(12.0);
-                ui.label(RichText::new("pbcleaner").size(25.0).strong().color(ACCENT));
-                ui.label(RichText::new("ПОРЯДОК В ПРОЕКТАХ").size(9.5).color(MUTED));
-                ui.add_space(35.0);
+                ui.label(
+                    RichText::new("pbcleaner")
+                        .size(25.0)
+                        .strong()
+                        .color(accent(ui)),
+                );
+                ui.label(
+                    RichText::new("ПОРЯДОК В ПРОЕКТАХ")
+                        .size(11.0)
+                        .color(muted(ui)),
+                );
+                ui.add_space(18.0);
                 for (page, label, caption) in [
                     (Page::Overview, "Обзор", "Объём и состояние"),
                     (Page::Projects, "Проекты", "Рабочие копии и сборки"),
-                    (Page::Caches, "Общие кэши", "Хранилища инструментов"),
+                    (Page::Caches, "Ресурсы и кэши", "Связанные и без владельца"),
+                    (Page::Growth, "Рост и бюджеты", "Сравнение проверок"),
+                    (Page::Coverage, "Область проверки", "Диски и пропуски"),
                     (Page::Plan, "Предпросмотр", "Последствия очистки"),
                     (Page::History, "Журнал", "История проверок"),
                     (Page::Settings, "Настройки", "Область и исключения"),
@@ -406,40 +500,112 @@ impl App {
                     if response.clicked() {
                         self.page = page;
                     }
-                    ui.label(RichText::new(caption).size(10.0).color(MUTED));
-                    ui.add_space(12.0);
+                    ui.label(RichText::new(caption).size(10.0).color(muted(ui)));
+                    ui.add_space(6.0);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
                         RichText::new(format!("v{} · Windows", env!("CARGO_PKG_VERSION")))
-                            .size(11.0)
-                            .color(MUTED),
+                            .size(12.0)
+                            .color(muted(ui)),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("Только инвентаризация\nУдаление отсутствует")
                             .size(12.0)
-                            .color(ACCENT),
+                            .color(accent(ui)),
                     );
                 });
             });
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(egui::Margin::symmetric(24, 16))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(match self.page { Page::Overview => "Обзор", Page::Projects => "Проекты", Page::Caches => "Общие кэши", Page::Plan => "Предпросмотр последствий", Page::History => "Журнал проверок", Page::Settings => "Настройки" }).size(24.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.running {
-                        if ui.button("Остановить").clicked() { self.cancel.store(true, Ordering::Relaxed); self.phase = "Останавливаем…".into(); }
-                        ui.spinner();
-                    } else if ui.add(egui::Button::new(RichText::new("Сканировать").color(Color32::WHITE)).fill(ACCENT).min_size(Vec2::new(126.0, 34.0))).clicked() { self.begin_scan(ctx); }
-                    if ui.add_enabled(!self.running && self.dialog_receiver.is_none(), egui::Button::new("Добавить папку").min_size(Vec2::new(120.0, 34.0))).clicked() { self.pick_folder(FolderPurpose::Root); }
+        egui::TopBottomPanel::top("toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(egui::Margin::symmetric(24, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(match self.page {
+                            Page::Overview => "Обзор",
+                            Page::Projects => "Проекты",
+                            Page::Caches => "Ресурсы и кэши",
+                            Page::Growth => "Рост и бюджеты",
+                            Page::Coverage => "Область проверки",
+                            Page::Plan => "Предпросмотр последствий",
+                            Page::History => "Журнал проверок",
+                            Page::Settings => "Настройки",
+                        })
+                        .size(24.0)
+                        .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.running {
+                            if ui.button("Остановить").clicked() {
+                                self.cancel.store(true, Ordering::Relaxed);
+                                self.phase = "Останавливаем…".into();
+                            }
+                            ui.spinner();
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Сканировать").color(Color32::WHITE),
+                                )
+                                .fill(ACCENT)
+                                .min_size(Vec2::new(126.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            self.begin_scan(ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.running && self.dialog_receiver.is_none(),
+                                egui::Button::new("Выбрать диски").min_size(Vec2::new(120.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            self.page = Page::Coverage;
+                        }
+                    });
                 });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if self.running {
+                        format!(
+                            "{} · {}: {}",
+                            self.phase,
+                            if self.phase.contains("поиск") {
+                                "каталогов"
+                            } else {
+                                "файлов"
+                            },
+                            self.files
+                        )
+                    } else if self.report.finished > 0 {
+                        format!(
+                            "Последняя проверка: {} · {:.1} с · {}",
+                            date(Some(self.report.finished)),
+                            self.report.elapsed_ms as f64 / 1000.0,
+                            if self.report.cancelled {
+                                "отменена"
+                            } else if self.report.is_partial() {
+                                "частичные данные"
+                            } else {
+                                "завершена"
+                            }
+                        )
+                    } else {
+                        "Выберите диски. Проекты и известные кэши будут найдены автоматически."
+                            .into()
+                    })
+                    .size(12.0)
+                    .color(muted(ui)),
+                );
             });
-            ui.add_space(6.0);
-            ui.label(RichText::new(if self.running { format!("{} · файлов: {}", self.phase, self.files) } else if self.report.finished > 0 { format!("Последняя проверка: {} · {:.1} с · {}", date(Some(self.report.finished)), self.report.elapsed_ms as f64 / 1000.0, if self.report.cancelled { "отменена" } else if self.report.is_partial() { "частичные данные" } else { "завершена" }) } else { "Выберите папки проектов и источники кэшей. Проверка начнётся по вашей команде.".into() }).size(12.0).color(MUTED));
-        });
     }
 
     fn overview(&mut self, ui: &mut egui::Ui) {
@@ -458,18 +624,19 @@ impl App {
             ui.label(
                 RichText::new("Сборки, зависимости и кэши — с привязкой к вашим проектам.")
                     .size(17.0)
-                    .color(MUTED),
+                    .color(muted(ui)),
             );
             ui.add_space(28.0);
             card(ui, |ui| {
-                ui.strong("Начните с папок, в которых хранится код");
+                ui.strong("Начните с выбора дисков");
+                self.disk_selector(ui);
                 ui.label("pbcleaner найдёт Rust, Node.js, Python и Gradle-проекты, посчитает объёмы и объяснит последствия возможной очистки.");
                 ui.add_space(14.0);
                 if ui.button("Настроить область проверки").clicked() {
                     self.page = Page::Settings;
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new("В этой версии нет операций удаления. Содержимое исходников, чатов и секретов не индексируется.").color(MUTED));
+                ui.label(RichText::new("В этой версии нет операций удаления. Содержимое исходников, чатов и секретов не индексируется.").color(muted(ui)));
             });
             return;
         }
@@ -490,8 +657,12 @@ impl App {
         ui.columns(3, |columns| {
             metric(
                 &mut columns[0],
-                "ПРОЕКТЫ",
-                &self.report.projects.len().to_string(),
+                "ПРОЕКТЫ / ПАКЕТЫ",
+                &format!(
+                    "{} / {}",
+                    self.report.analysis.groups.len(),
+                    self.report.projects.len()
+                ),
                 &format!("Корней в области: {}", self.settings.roots.len()),
             );
             metric(
@@ -519,21 +690,22 @@ impl App {
                             bytes(self.report.unique_resource_bytes)
                         })
                         .size(22.0)
-                        .color(ACCENT),
+                        .color(accent(ui)),
                     );
                 });
             });
-            ui.label(RichText::new("Логические байты с учётом file identity и hard links. Это не обещание освобождаемого места: выделенный размер, сжатие и sparse files пока не измеряются.").size(12.0).color(MUTED));
+            ui.label(RichText::new("Логические байты с учётом file identity и hard links. Это не обещание освобождаемого места: выделенный размер, сжатие и sparse files пока не измеряются.").size(12.0).color(muted(ui)));
             if self.report.identity_unknown > 0 {
                 ui.label(
                     RichText::new(format!(
                         "У {} файлов identity недоступен: общий объём приблизительный.",
                         self.report.identity_unknown
                     ))
-                    .color(AMBER),
+                    .color(warning_color(ui)),
                 );
             }
         });
+        self.alerts(ui);
         ui.add_space(22.0);
         ui.horizontal(|ui| {
             ui.heading("На что обратить внимание");
@@ -544,53 +716,14 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        let mut projects: Vec<Project> = self.report.projects.clone();
-        projects.sort_by_key(|p| std::cmp::Reverse(self.report.project_bytes(&p.id)));
-        for project in projects.iter().take(6) {
-            let size = self.report.project_bytes(&project.id);
-            if size == 0 {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(false, RichText::new(&project.name).strong())
-                        .clicked()
-                    {
-                        self.selected_project = Some(project.id.clone());
-                        self.page = Page::Projects;
-                    }
-                    ui.label(
-                        RichText::new(project.ecosystems.join(" · "))
-                            .small()
-                            .color(MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.strong(bytes(size));
-                    });
-                });
-                ui.label(
-                    RichText::new(if self.settings.protected.contains(&project.id) {
-                        "Проект защищён. Общие связанные ресурсы также отмечены защитой.".into()
-                    } else {
-                        format!(
-                            "{} · сначала просмотрите состав и последствия",
-                            activity_label(project, self.settings.inactive_days)
-                        )
-                    })
-                    .color(MUTED)
-                    .size(12.0),
-                );
-            });
-            ui.add_space(6.0);
-        }
+        self.overview_groups(ui);
         if !self.report.warnings.is_empty() {
             ui.add_space(18.0);
             ui.collapsing(
                 format!("Ограничения проверки ({})", self.report.warnings.len()),
                 |ui| {
                     for warning in &self.report.warnings {
-                        ui.label(RichText::new(warning).small().color(AMBER));
+                        ui.label(RichText::new(warning).small().color(warning_color(ui)));
                     }
                 },
             );
@@ -610,98 +743,8 @@ impl App {
                 "Экспорт содержит локальные пути. Перед передачей другим проверьте его содержимое.",
             )
             .small()
-            .color(MUTED),
+            .color(muted(ui)),
         );
-    }
-
-    fn projects(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Имя, путь или технология")
-                    .desired_width(240.0),
-            );
-            egui::ComboBox::from_id_salt("ecosystem")
-                .selected_text(&self.ecosystem)
-                .show_ui(ui, |ui| {
-                    for label in ["Все", "Rust", "Node.js", "Python", "Gradle", "Git"] {
-                        ui.selectable_value(&mut self.ecosystem, label.into(), label);
-                    }
-                });
-            ui.checkbox(&mut self.protected_only, "Защищённые");
-            ui.checkbox(&mut self.old_only, "Давно не менялись");
-        });
-        ui.add_space(10.0);
-        let query = self.query.to_lowercase();
-        let mut projects: Vec<Project> = self
-            .report
-            .projects
-            .iter()
-            .filter(|p| {
-                (query.is_empty()
-                    || format!("{} {} {}", p.name, p.path.display(), p.ecosystems.join(" "))
-                        .to_lowercase()
-                        .contains(&query))
-                    && (self.ecosystem == "Все" || p.ecosystems.contains(&self.ecosystem))
-                    && (!self.protected_only || self.settings.protected.contains(&p.id))
-                    && (!self.old_only || is_old(p, self.settings.inactive_days))
-            })
-            .cloned()
-            .collect();
-        if self.largest_first {
-            projects.sort_by_key(|p| std::cmp::Reverse(self.report.project_bytes(&p.id)));
-        } else {
-            projects.sort_by_key(|p| p.name.to_lowercase());
-        }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Проектов: {}", projects.len())).color(MUTED));
-            ui.checkbox(&mut self.largest_first, "Сначала большие");
-        });
-        if projects.is_empty() {
-            empty(
-                ui,
-                if self.running {
-                    "Ищем проекты…"
-                } else {
-                    "Проекты не найдены"
-                },
-                "Проверьте выбранные папки, глубину поиска и фильтры.",
-            );
-            return;
-        }
-        let compact = ui.available_width() < 850.0;
-        let table = TableBuilder::new(ui)
-            .id_salt(("projects", compact))
-            .striped(true)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(150.0))
-            .column(Column::initial(90.0))
-            .column(Column::initial(100.0));
-        let table = if compact {
-            table
-        } else {
-            table
-                .column(Column::initial(145.0))
-                .column(Column::initial(90.0))
-        };
-        table.header(30.0, |mut header| { for title in ["Проект / рабочая копия", "Технология", "Ресурсы"] { header.col(|ui| { ui.strong(title); }); } if !compact { for title in ["Активность", "Защита"] { header.col(|ui| { ui.strong(title); }); } } })
-            .body(|body| { body.rows(48.0, projects.len(), |mut row| {
-                let project = &projects[row.index()];
-                row.col(|ui| { ui.vertical(|ui| {
-                    if ui.selectable_label(self.selected_project.as_ref() == Some(&project.id), RichText::new(&project.name).strong()).clicked() { self.selected_project = Some(project.id.clone()); self.detail_tab = 0; }
-                    ui.add(egui::Label::new(RichText::new(display_path(&project.path)).size(10.0).color(MUTED)).truncate()).on_hover_text(project.path.display().to_string());
-                }); });
-                row.col(|ui| { ui.label(project.ecosystems.join(" / ")); });
-                row.col(|ui| { if project.source.measured { ui.strong(bytes(self.report.project_bytes(&project.id))); } else { ui.label("Считается…"); } });
-                if !compact {
-                row.col(|ui| { ui.label(RichText::new(activity_label(project, self.settings.inactive_days)).size(12.0)).on_hover_text(format!("Изменения файлов вне известных outputs: {}\nHEAD reflog: {}\nЛокальные изменения Git и дата коммита отдельно не проверяются.", date(project.source.last_modified), date(project.git_activity))); });
-                row.col(|ui| {
-                    let mut protected = self.settings.protected.contains(&project.id);
-                    if ui.checkbox(&mut protected, "Хранить").changed() { self.protect(&project.id, protected); }
-                });
-                }
-            }); });
     }
 
     fn protect(&mut self, id: &str, protect: bool) {
@@ -726,7 +769,7 @@ impl App {
                     self.selected_project = None;
                 }
             });
-            ui.label(RichText::new(project.ecosystems.join(" · ")).color(ACCENT));
+            ui.label(RichText::new(project.ecosystems.join(" · ")).color(accent(ui)));
             ui.add_space(8.0);
             ui.add(egui::Label::new(display_path(&project.path)).wrap());
             ui.horizontal(|ui| {
@@ -792,43 +835,15 @@ impl App {
                         project.branch.as_deref().unwrap_or("Не определена")
                     ));
                     ui.add_space(12.0);
-                    ui.label("Дата коммита и Git dirty status в этой сборке не определяются. Недоступные данные не считаются признаком заброшенности.");
-                    ui.label(RichText::new("Активность отражает изменения файлов вне известных outputs, а не время последнего открытия проекта.").color(MUTED));
+                    self.git_details(ui, &project);
+                    ui.label(RichText::new("Активность отражает изменения файлов вне известных outputs, а не время последнего открытия проекта.").color(muted(ui)));
                     for notice in &project.notices {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(notice).color(AMBER));
+                        ui.label(RichText::new(notice).color(warning_color(ui)));
                     }
                 }
                 _ => {
-                    if let Some(parent) = project
-                        .workspace
-                        .as_ref()
-                        .and_then(|id| self.report.projects.iter().find(|p| &p.id == id))
-                    {
-                        ui.label(format!("Workspace: {}", parent.name));
-                    }
-                    if let Some(common) = &project.git_common_dir {
-                        ui.strong("Git common directory");
-                        ui.label(common.display().to_string());
-                        for related in self.report.projects.iter().filter(|p| {
-                            p.id != project.id && p.git_common_dir.as_ref() == Some(common)
-                        }) {
-                            ui.label(format!(
-                                "Связанная рабочая копия: {}",
-                                related.path.display()
-                            ));
-                        }
-                    }
-                    ui.add_space(12.0);
-                    ui.strong("Объявленные локальные зависимости");
-                    if project.dependencies.is_empty() {
-                        ui.label("Не найдены в поддерживаемых декларациях.");
-                    }
-                    for dependency in &project.dependencies {
-                        ui.label(dependency.display().to_string());
-                    }
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Связь с общим package cache обозначает потенциальное использование. Полный граф потребителей неизвестен.").color(MUTED));
+                    self.relations(ui, &project.id);
                 }
             }
         } else if let Some(resource) = self
@@ -852,8 +867,8 @@ impl App {
             ui.strong(&resource.name);
             ui.label(
                 RichText::new(resource.kind.label())
-                    .size(11.0)
-                    .color(ACCENT),
+                    .size(12.0)
+                    .color(accent(ui)),
             );
             ui.add(egui::Label::new(display_path(&resource.path)).wrap());
             ui.label(
@@ -868,8 +883,13 @@ impl App {
                 .strong(),
             );
             measurement_status(ui, &resource.measurement);
+            ui.collapsing("Пропуски внутри ресурса", |ui| {
+                for issue in &resource.measurement.issues {
+                    ui.label(format!("{}: {}", issue.path.display(), issue.reason));
+                }
+            });
             if resource.protected(&self.settings) {
-                ui.label(RichText::new("Связан с защищённым проектом").color(ACCENT));
+                ui.label(RichText::new("Связан с защищённым проектом").color(accent(ui)));
             }
             ui.add_space(6.0);
             ui.strong("Почему найдено");
@@ -879,14 +899,23 @@ impl App {
             }
             ui.add_space(8.0);
             ui.strong("Последствия возможной очистки");
-            ui.label(resource.kind.impact());
+            for text in analysis::consequences(&self.report, resource) {
+                ui.label(text);
+            }
+            self.resource_parts(ui, resource);
+            self.relations(ui, &resource.id);
+            self.manual_binding(ui, resource);
+            self.resource_budget(ui, resource);
             if !resource.measurement.review_paths.is_empty() {
-                ui.label(RichText::new("Есть файлы, требующие отдельной проверки:").color(AMBER));
+                ui.label(
+                    RichText::new("Есть файлы, требующие отдельной проверки:")
+                        .color(warning_color(ui)),
+                );
                 for path in &resource.measurement.review_paths {
                     ui.label(
                         RichText::new(path.display().to_string())
-                            .size(11.0)
-                            .color(AMBER),
+                            .size(12.0)
+                            .color(warning_color(ui)),
                     );
                 }
             }
@@ -903,7 +932,7 @@ impl App {
                 ui.label(
                     RichText::new("Другие потребители и активные процессы не проверены.")
                         .small()
-                        .color(AMBER),
+                        .color(warning_color(ui)),
                 );
             }
             let mut selected = self.plan.contains(&resource.id);
@@ -913,6 +942,7 @@ impl App {
             {
                 if selected {
                     self.plan.insert(resource.id.clone());
+                    self.default_parts(resource);
                 } else {
                     self.plan.remove(&resource.id);
                 }
@@ -921,74 +951,6 @@ impl App {
                 ui.ctx().copy_text(resource.path.display().to_string());
             }
         });
-    }
-
-    fn caches(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Точные источники включаются в настройках. Граф потребителей общих кэшей заведомо неполный.").color(MUTED));
-        ui.add_space(14.0);
-        let resources: Vec<Resource> = self
-            .report
-            .resources
-            .iter()
-            .filter(|r| r.owners.is_empty())
-            .cloned()
-            .collect();
-        if resources.is_empty() {
-            empty(
-                ui,
-                "Кэши ещё не проверены",
-                "Включите нужные источники в настройках и запустите сканирование.",
-            );
-            if ui.button("Выбрать источники").clicked() {
-                self.page = Page::Settings;
-            }
-            return;
-        }
-        for resource in &resources {
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.selected_resource.as_ref() == Some(&resource.id),
-                            RichText::new(&resource.name).strong(),
-                        )
-                        .clicked()
-                    {
-                        self.selected_resource = Some(resource.id.clone());
-                        self.selected_project = None;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.strong(if resource.measurement.measured {
-                            bytes(resource.measurement.logical_bytes)
-                        } else {
-                            "Не измерено".into()
-                        });
-                    });
-                });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(display_path(&resource.path))
-                            .small()
-                            .color(MUTED),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(resource.path.display().to_string());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "{} потенциальных потребителей",
-                        resource.potential_consumers.len()
-                    ));
-                    if resource.protected(&self.settings) {
-                        ui.colored_label(ACCENT, "Есть защита");
-                    }
-                    if !resource.measurement.complete {
-                        ui.colored_label(AMBER, "Неполные данные");
-                    }
-                });
-            });
-            ui.add_space(8.0);
-        }
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
@@ -1011,14 +973,15 @@ impl App {
                 "Откройте карточку проекта или общего кэша и добавьте ресурс в предпросмотр.",
             );
         }
+        self.plan_totals(ui, &resources);
         for resource in &resources {
             self.resource_card(ui, resource);
             ui.add_space(10.0);
         }
     }
 
-    fn history_page(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Сохраняются последние 30 проверок. Отменённая проверка не заменяет последнюю полную.").color(MUTED));
+    fn history_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Сохраняются последние 30 проверок. Отменённая проверка не заменяет последнюю полную.").color(muted(ui)));
         ui.add_space(16.0);
         if self.history.is_empty() {
             empty(
@@ -1027,10 +990,13 @@ impl App {
                 "Журнал появится после первого сканирования.",
             );
         }
-        for entry in &self.history {
+        for entry in self.history.clone() {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong(date(Some(entry.started)));
+                    if ui.button("Открыть снимок").clicked() {
+                        self.open_snapshot(entry.id);
+                    }
                     ui.colored_label(
                         if entry.status == "Завершено" {
                             ACCENT
@@ -1053,12 +1019,14 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Папки проектов");
+        self.disk_selector(ui);
+        ui.add_space(20.0);
+        ui.heading("Дополнительные папки (необязательно)");
         ui.label(
             RichText::new(
-                "Только выбранные локальные папки. Ссылки и облачные placeholders не обходятся.",
+                "Вся глубина. Обычные ссылки в выбранной области разрешаются один раз; остальные пропуски видны в разделе области проверки.",
             )
-            .color(MUTED),
+            .color(muted(ui)),
         );
         ui.add_space(8.0);
         let mut changed = false;
@@ -1099,7 +1067,7 @@ impl App {
         });
         ui.add_space(24.0);
         ui.heading("Источники общих кэшей");
-        ui.label(RichText::new("Показаны существующие точные пути из проверенных upstream-каталогов. По умолчанию всё выключено.").color(MUTED));
+        ui.label(RichText::new("Внутри выбранных дисков известные кэши включаются автоматически. Флажки ниже добавляют отдельные источники вне дисков.").color(muted(ui)));
         ui.add_space(8.0);
         ui.add_enabled_ui(!self.running, |ui| {
             if self.settings.caches.is_empty() {
@@ -1111,8 +1079,8 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(display_path(&cache.path))
-                                .size(10.5)
-                                .color(MUTED),
+                                .size(11.5)
+                                .color(muted(ui)),
                         )
                         .truncate(),
                     )
@@ -1140,7 +1108,7 @@ impl App {
                 "Свой источник будет отмечен как непроверенный. Его содержимое только измеряется.",
             )
             .small()
-            .color(MUTED),
+            .color(muted(ui)),
         );
         ui.add_space(20.0);
         ui.heading("Исключения и параметры");
@@ -1170,12 +1138,6 @@ impl App {
             ui.add_space(10.0);
             changed |= ui
                 .add(
-                    egui::Slider::new(&mut self.settings.max_depth, 1..=24)
-                        .text("Глубина поиска проектов"),
-                )
-                .changed();
-            changed |= ui
-                .add(
                     egui::Slider::new(&mut self.settings.workers, 1..=8)
                         .text("Задач измерения одновременно"),
                 )
@@ -1201,7 +1163,7 @@ impl App {
         ui.add_space(18.0);
         ui.label(RichText::new("Данные приложения").strong());
         ui.label(self.data_directory.display().to_string());
-        ui.label(RichText::new("Индекс SQLite и config.toml хранятся локально. Автоматический запуск, удаление и передача данных отсутствуют.").small().color(MUTED));
+        ui.label(RichText::new("Индекс SQLite и config.toml хранятся локально. Автоматический запуск, удаление и передача данных отсутствуют.").small().color(muted(ui)));
         if changed {
             self.persist();
         }
@@ -1228,7 +1190,12 @@ impl eframe::App for App {
         self.toolbar(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("READ ONLY").small().strong().color(ACCENT));
+                ui.label(
+                    RichText::new("READ ONLY")
+                        .small()
+                        .strong()
+                        .color(accent(ui)),
+                );
                 if self.running {
                     ui.add(egui::Label::new(self.current.display().to_string()).truncate());
                 } else {
@@ -1237,7 +1204,7 @@ impl eframe::App for App {
                             "Данные проверки локальны · правила имеют ссылки на источники",
                         )
                         .small()
-                        .color(MUTED),
+                        .color(muted(ui)),
                     );
                 }
             });
@@ -1260,17 +1227,25 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(24)).show(ctx, |ui| {
             if let Some(error) = &self.config_error {
-                ui.colored_label(AMBER, format!("Настройки не прочитаны: {error}. Исходный файл сохранён; изменения только в сессии."));
+                ui.colored_label(warning_color(ui), format!("Настройки не прочитаны: {error}. Исходный файл сохранён; изменения только в сессии."));
             }
             if let Some((text, is_error)) = self.message.clone() {
                 ui.horizontal_wrapped(|ui| { ui.colored_label(if is_error { AMBER } else { ACCENT }, text); if ui.small_button("Скрыть").clicked() { self.message = None; } });
                 ui.add_space(10.0);
             }
-            if self.page == Page::Projects { self.projects(ui); }
+            if self.page == Page::Projects { self.projects_tree(ui); }
             else { egui::ScrollArea::vertical().id_salt("main_scroll").show(ui, |ui| {
-                match self.page { Page::Overview => self.overview(ui), Page::Caches => self.caches(ui), Page::Plan => self.preview(ui), Page::History => self.history_page(ui), Page::Settings => self.settings_page(ui), Page::Projects => {} }
+                match self.page { Page::Overview => self.overview(ui), Page::Caches => self.resources_page(ui), Page::Growth => self.growth_page(ui), Page::Coverage => self.coverage_page(ui), Page::Plan => self.preview(ui), Page::History => self.history_page(ui), Page::Settings => self.settings_page(ui), Page::Projects => {} }
             }); }
         });
+        if self.settings.rescan_minutes > 0 && !self.settings.roots.is_empty() {
+            if !self.running
+                && self.last_scan.elapsed().as_secs() >= self.settings.rescan_minutes as u64 * 60
+            {
+                self.begin_scan(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_secs(10));
+        }
         if self.running || self.dialog_receiver.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1339,6 +1314,7 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .corner_radius(9)
         .inner_margin(16)
         .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
             ui.set_min_width((ui.available_width() - 2.0).max(0.0));
             add(ui);
         });
@@ -1346,10 +1322,10 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 fn metric(ui: &mut egui::Ui, label: &str, value: &str, description: &str) {
     card(ui, |ui| {
-        ui.label(RichText::new(label).size(10.5).color(MUTED));
+        ui.label(RichText::new(label).size(11.5).color(muted(ui)));
         ui.add_space(5.0);
         ui.label(RichText::new(value).size(29.0).strong());
-        ui.label(RichText::new(description).size(11.0).color(MUTED));
+        ui.add(egui::Label::new(RichText::new(description).size(12.0).color(muted(ui))).wrap());
     });
 }
 
@@ -1357,7 +1333,7 @@ fn empty(ui: &mut egui::Ui, title: &str, text: &str) {
     ui.add_space(30.0);
     ui.heading(title);
     ui.add_space(10.0);
-    ui.label(RichText::new(text).color(MUTED));
+    ui.label(RichText::new(text).color(muted(ui)));
 }
 
 fn activity_label(project: &Project, days: u32) -> String {
@@ -1412,7 +1388,7 @@ fn measurement_status(ui: &mut egui::Ui, measurement: &Measurement) {
                 "частичные данные"
             }
         ))
-        .size(11.0)
+        .size(12.0)
         .color(if measurement.complete { MUTED } else { AMBER }),
     );
     if measurement.errors > 0 || measurement.skipped > 0 {
@@ -1422,7 +1398,7 @@ fn measurement_status(ui: &mut egui::Ui, measurement: &Measurement) {
                 measurement.skipped, measurement.errors
             ))
             .small()
-            .color(AMBER),
+            .color(warning_color(ui)),
         );
     }
 }

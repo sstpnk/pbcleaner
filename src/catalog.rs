@@ -160,8 +160,40 @@ pub const ARTIFACTS: &[ArtifactRule] = &[
 pub fn skip_discovery(name: &str) -> bool {
     matches!(
         name,
-        ".git" | ".svn" | ".hg" | ".local" | ".idea" | ".vs" | "node_modules"
+        ".git" | ".svn" | ".hg" | ".idea" | ".vs" | "node_modules"
     )
+}
+
+/// Recognize a cache by a tool-specific layout, including other users/custom roots.
+pub fn discover_cache(path: &Path) -> Option<CacheLocation> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?.file_name()?.to_str()?.to_ascii_lowercase();
+    let (eco, title, source) = match (parent.as_str(), name) {
+        ("install", "cache") if path.parent()?.parent()?.file_name()?.to_str()? == ".bun" => {
+            ("Node.js", "Bun install cache", DEVELOPER)
+        }
+        ("registry", "cache" | "src")
+            if path.parent()?.parent()?.file_name()?.to_str()? == ".cargo" =>
+        {
+            ("Rust", "Cargo registry", DEVELOPER)
+        }
+        (".gradle", "caches") => ("Gradle", "Gradle cache", DEVELOPER),
+        ("wrapper", "dists") if path.parent()?.parent()?.file_name()?.to_str()? == ".gradle" => {
+            ("Gradle", "Gradle wrapper", DEVELOPER)
+        }
+        (_, "_cacache") if path.join("content-v2").is_dir() => {
+            ("Node.js", "npm content cache", KUDU)
+        }
+        ("pnpm", "store") => ("Node.js", "pnpm store", KUDU),
+        ("pip", "Cache" | "cache")
+            if path.join("wheels").is_dir() || path.join("http-v2").is_dir() =>
+        {
+            ("Python", "pip cache", KUDU)
+        }
+        ("uv", "cache") if path.join("CACHEDIR.TAG").is_file() => ("Python", "uv cache", DEVELOPER),
+        _ => return None,
+    };
+    Some(CacheLocation { name: title.into(), path: path.into(), ecosystem: eco.into(), explanation: "Распознана специфичная структура хранилища инструмента; правила закреплены за upstream-каталогом".into(), verified_role: true, enabled: true, source_url: source.into() })
 }
 
 pub fn review_name(name: &str) -> bool {
@@ -228,6 +260,25 @@ pub fn cache_catalog(home: &Path, local: &Path, roaming: &Path) -> Vec<CacheLoca
             "Кэш Cargo. Известны только потенциальные потребители среди найденных Rust-проектов; toolchain и настройки не сканируются.",
         );
     }
+    add(
+        "Bun · загруженные пакеты",
+        home.join(".bun/install/cache"),
+        "Node.js",
+        DEVELOPER,
+        true,
+        "Кэш Bun из upstream developer; пакеты внутри не считаются отдельными проектами. Пакетные связи Bun пока неизвестны.",
+    );
+    let go = std::env::var_os("GOPATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("go"));
+    add(
+        "Go · загрузки модулей",
+        go.join("pkg/mod/cache"),
+        "Go",
+        DEVELOPER,
+        true,
+        "Точный download cache из upstream; это не весь pkg/mod и не исходники Go-проектов. Граф Go не реализован.",
+    );
     add(
         "Gradle · зависимости и сборки",
         gradle.join("caches"),

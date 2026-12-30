@@ -8,7 +8,6 @@ publish = false
 
 [dependencies]
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu", "glow", "accesskit", "x11", "wayland"] }
-egui_extras = "0.33.3"
 rfd = "0.15.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -16,6 +15,11 @@ toml = "0.8.23"
 rusqlite = { version = "0.37", features = ["bundled"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 glob = "0.3"
+walkdir = "2.5"
+serde_yaml_ng = "0.10"
+base64 = "0.22"
+regex = "1"
+url = "2.5"
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }

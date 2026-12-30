@@ -35,6 +35,11 @@ pub struct Settings {
     pub workers: usize,
     pub inactive_days: u32,
     pub dark_mode: bool,
+    pub budget_gib: u64,
+    pub growth_alert_mib: u64,
+    pub rescan_minutes: u32,
+    pub bindings: Vec<ManualBinding>,
+    pub resource_budgets: std::collections::BTreeMap<String, u64>,
 }
 
 impl Default for Settings {
@@ -49,6 +54,11 @@ impl Default for Settings {
             workers: 2,
             inactive_days: 30,
             dark_mode: false,
+            budget_gib: 50,
+            growth_alert_mib: 1024,
+            rescan_minutes: 0,
+            bindings: vec![],
+            resource_budgets: Default::default(),
         }
     }
 }
@@ -58,9 +68,9 @@ impl Settings {
         if self.version != 1 {
             return Err("Неподдерживаемая версия настроек".into());
         }
-        if !(1..=24).contains(&self.max_depth)
-            || !(1..=8).contains(&self.workers)
+        if !(1..=8).contains(&self.workers)
             || !(1..=3650).contains(&self.inactive_days)
+            || self.rescan_minutes > 10080
         {
             return Err("Параметры проверки вне допустимых границ".into());
         }
@@ -132,6 +142,12 @@ pub struct Measurement {
     pub measured: bool,
     pub last_modified: Option<i64>,
     pub review_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub parts: Vec<ResourcePart>,
+    #[serde(default)]
+    pub issues: Vec<Coverage>,
+    #[serde(default)]
+    pub links: Vec<Relation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -192,12 +208,14 @@ pub struct ScanReport {
     pub visited_files: u64,
     pub unique_resource_bytes: u64,
     pub identity_unknown: u64,
+    #[serde(default)]
+    pub analysis: Analysis,
 }
 
 impl Default for ScanReport {
     fn default() -> Self {
         Self {
-            schema: 1,
+            schema: 2,
             started: now(),
             finished: 0,
             elapsed_ms: 0,
@@ -209,6 +227,7 @@ impl Default for ScanReport {
             visited_files: 0,
             unique_resource_bytes: 0,
             identity_unknown: 0,
+            analysis: Analysis::default(),
         }
     }
 }
@@ -224,6 +243,8 @@ impl ScanReport {
     pub fn is_partial(&self) -> bool {
         self.cancelled
             || !self.warnings.is_empty()
+            || self.analysis.coverage.iter().any(|c| c.incomplete)
+            || self.analysis.coverage_omitted > 0
             || self.resources.iter().any(|r| !r.measurement.complete)
             || self.projects.iter().any(|p| !p.source.complete)
     }
@@ -253,4 +274,90 @@ pub fn date(value: Option<i64>) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "Неизвестно".into())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ManualBinding {
+    pub resource: String,
+    pub project: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Analysis {
+    pub groups: Vec<ProjectGroup>,
+    pub edges: Vec<Relation>,
+    pub git: Vec<GitState>,
+    pub locks: Vec<LockState>,
+    pub coverage: Vec<Coverage>,
+    pub directories: u64,
+    pub repeated: u64,
+    pub coverage_omitted: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProjectGroup {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+    pub working_copies: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Relation {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub evidence: String,
+    pub source: PathBuf,
+    pub matches: u64,
+    pub examples: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GitState {
+    pub project: String,
+    pub checked: bool,
+    pub staged: u64,
+    pub modified: u64,
+    pub untracked: u64,
+    pub commit: Option<i64>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LockState {
+    pub project: String,
+    pub path: PathBuf,
+    pub packages: usize,
+    pub parsed: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Coverage {
+    pub path: PathBuf,
+    pub reason: String,
+    pub incomplete: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ResourcePart {
+    pub class: String,
+    pub bytes: u64,
+    pub files: u64,
+    pub examples: Vec<PathBuf>,
+}
+
+impl ScanReport {
+    pub fn record_coverage(&mut self, path: &std::path::Path, reason: &str, incomplete: bool) {
+        if self.analysis.coverage.len() < 2000 {
+            self.analysis.coverage.push(Coverage {
+                path: path.into(),
+                reason: reason.into(),
+                incomplete,
+            });
+        } else {
+            self.analysis.coverage_omitted += 1;
+        }
+    }
 }

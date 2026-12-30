@@ -23,9 +23,17 @@
 - Upstream-метки `safe` не превращаются в разрешение на удаление. В этой версии вообще нет destructive backend. Установленные зависимости, общие кэши, результаты сборки и неизвестные данные имеют разные последствия.
 - Общие имена `build`, `target`, `dist`, `.cache` не признаются мусором сами по себе. Для поддержанных outputs нужен маркер экосистемы; `dist` и другие пользовательские результаты не включены в автоматическое распознавание outputs.
 - Не переносится «весь профиль AI-инструмента» или очистка истории/памяти. Для AI-кэшей включаются только точные пути, каждый отдельно и по выбору пользователя.
-- Связь обычного кэша пакетов с проектом обозначается **потенциальной**, если известна только экосистема. Это не доказательство конкретного обращения к ресурсу. Связь локального output с проектом или объявленным Cargo workspace обозначается отдельно.
+- Совпадение экосистемы больше не создаёт связь. Для Cargo/npm/Gradle/Python сопоставляются конкретные пакеты и структура хранилища; pnpm storeDir, установленные ссылки и ручные связи имеют отдельные доказательства. Наличие пакета не доказывает недавнее использование, полноту offline или отсутствие других потребителей.
 - Cargo workspace, статические path/file/link-зависимости и конфигурационный target-dir дополняют upstream-каталог по форматам манифестов. Динамические Gradle scripts не выполняются. Полный граф внешних зависимостей и живых AI-сессий пока неизвестен.
 - Группировка по Git common dir не стирает отдельные рабочие копии: они остаются отдельными строками с явной связью.
 - Сигналы критичности — основания для просмотра, а не оценка ценности содержимого. Например, `.db` внутри пакета может быть тестовой фикстурой, но это всё равно видно в карточке. Содержимое файла не читается.
 
 Проверки адаптаций находятся в [inventory.rs](../tests/inventory.rs): положительные и отрицательные маркеры, workspaces, hard links, worktree common dir, границы области, отмена, защита, AI-профили и Windows junction.
+
+## Расширенный read-only этап
+
+Повторно изучены [CleanSys walk.rs](https://github.com/sorinirimies/cleansys/blob/e9a8214779d4dd019cc0c2142d08842e58d68ebb/crates/cleansys-core/src/engine/walk.rs), [purgeit project.ts](https://github.com/nandan-varma/purgeit/blob/cf10dd17db5fade48014992ee1d48c753fa65550/src/scan/project.ts), [agent_gc artifacts.rs](https://github.com/Dimitreee/agent_gc/blob/a96990c934ba30b727dd8ae7e6dc665f07aef367/crates/core/src/artifacts.rs) и worktrees.rs. От purgeit сохранено разделение логического репозитория и checkout; от agent_gc — неизвестность при неполных данных. Ограничения глубины этих проектов сознательно не перенесены: пользователь выбирает диск, обход идёт до конца с физическими ID и видимыми пропусками.
+
+Форматы связей дополнительно сверены с первичными источниками: [pnpm workspaces](https://pnpm.io/workspaces), [Gradle dependency caching](https://docs.gradle.org/current/userguide/dependency_caching.html), [uv cache](https://docs.astral.sh/uv/concepts/cache/), [git status](https://git-scm.com/docs/git-status), [Windows FILE_ID_INFO](https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_id_info). Проектные scripts и штатные команды очистки не запускаются. Подробная матрица доказательств — [STAGE2.md](STAGE2.md).
+
+При полном обходе дополнительно применены точные upstream пути `~/.bun/install/cache` и `${GOPATH:-~/go}/pkg/mod/cache` из developer.toml / Kudu. Содержимое install/cache и вложенных node_modules не становится самостоятельными проектами. Весь Go pkg/mod не объявляется кэшем загрузок: его служебное дерево исключается из поиска проектов, измеряется точный cache leaf.

@@ -226,7 +226,7 @@ fn cancellation_is_explicit_and_unmeasured_is_not_complete() {
 }
 
 #[test]
-fn caches_are_opt_in_and_consumers_are_potential() {
+fn explicit_cache_outside_scope_is_opt_in_and_ecosystem_alone_is_not_a_link() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "repo/package.json", "{}");
     write(dir.path(), "cache/content-v2/file", vec![1; 55]);
@@ -249,7 +249,7 @@ fn caches_are_opt_in_and_consumers_are_potential() {
     let report = scanner::scan(&settings, Arc::new(AtomicBool::new(false)), None);
     assert_eq!(report.resources[0].measurement.logical_bytes, 55);
     assert!(report.resources[0].owners.is_empty());
-    assert_eq!(report.resources[0].potential_consumers.len(), 1);
+    assert!(report.resources[0].potential_consumers.is_empty());
 }
 
 #[test]

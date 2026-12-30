@@ -17,6 +17,7 @@ pub struct Store {
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
+    pub id: i64,
     pub started: i64,
     pub projects: usize,
     pub resources: usize,
@@ -103,9 +104,7 @@ impl Store {
     pub fn latest(&self) -> Result<Option<ScanReport>, String> {
         let mut query = self
             .connection
-            .prepare(
-                "SELECT report FROM scans WHERE cancelled=0 ORDER BY partial ASC,id DESC LIMIT 1",
-            )
+            .prepare("SELECT report FROM scans WHERE cancelled=0 ORDER BY id DESC LIMIT 1")
             .map_err(|e| e.to_string())?;
         let mut rows = query.query([]).map_err(|e| e.to_string())?;
         match rows.next().map_err(|e| e.to_string())? {
@@ -122,16 +121,17 @@ impl Store {
     pub fn history(&self) -> Result<Vec<HistoryEntry>, String> {
         let mut query = self
             .connection
-            .prepare("SELECT report FROM scans ORDER BY id DESC LIMIT 30")
+            .prepare("SELECT id,report FROM scans ORDER BY id DESC LIMIT 30")
             .map_err(|e| e.to_string())?;
         let rows = query
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
         let mut history = vec![];
         for row in rows {
-            let report: ScanReport = serde_json::from_str(&row.map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+            let (id, json) = row.map_err(|e| e.to_string())?;
+            let report: ScanReport = serde_json::from_str(&json).map_err(|e| e.to_string())?;
             history.push(HistoryEntry {
+                id,
                 started: report.started,
                 projects: report.projects.len(),
                 resources: report.resources.len(),
@@ -148,5 +148,58 @@ impl Store {
             });
         }
         Ok(history)
+    }
+
+    pub fn load(&self, id: i64) -> Result<ScanReport, String> {
+        let json: String = self
+            .connection
+            .query_row("SELECT report FROM scans WHERE id=?1", [id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        serde_json::from_str(&json).map_err(|e| e.to_string())
+    }
+
+    pub fn baseline(&self, current: &ScanReport) -> Result<Option<ScanReport>, String> {
+        self.baseline_before(current, i64::MAX)
+    }
+
+    pub fn baseline_before(
+        &self,
+        current: &ScanReport,
+        upper_id: i64,
+    ) -> Result<Option<ScanReport>, String> {
+        for entry in self.history()? {
+            if entry.id >= upper_id {
+                continue;
+            }
+            let report = self.load(entry.id)?;
+            if report.scope == current.scope && report.schema == current.schema && !report.cancelled
+            {
+                return Ok(Some(report));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn migrate_settings(
+        &self,
+        settings: &mut Settings,
+        current: &ScanReport,
+    ) -> Result<bool, String> {
+        // The last legacy scan may have omitted a protected nested project. Consult
+        // all retained snapshots, not only the immediately preceding scope.
+        let mut query = self
+            .connection
+            .prepare("SELECT report FROM scans ORDER BY id DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut changed = false;
+        for row in rows {
+            let old: ScanReport = serde_json::from_str(&row.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            changed |= crate::analysis::migrate_legacy_settings(settings, &old, current);
+        }
+        Ok(changed)
     }
 }
