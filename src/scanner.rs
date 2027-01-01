@@ -127,8 +127,6 @@ fn cargo_paths(value: &toml::Value, base: &Path, paths: &mut Vec<PathBuf>) {
                         }
                     }
                 }
-            } else if key == "workspace" {
-                cargo_paths(value, base, paths);
             } else if key == "target"
                 && let Some(targets) = value.as_table()
             {
@@ -509,6 +507,7 @@ fn measure(
     let mut result = Measurement {
         complete: true,
         measured: true,
+        measured_at: now(),
         ..Default::default()
     };
     if platform::plain_metadata(path).is_err() {
@@ -632,6 +631,46 @@ fn measure(
     result
 }
 
+fn effective_settings(settings: &Settings) -> Settings {
+    let mut effective = settings.clone();
+    for cache in catalog::available_caches() {
+        if !effective.caches.iter().any(|c| c.path == cache.path) {
+            effective.caches.push(cache);
+        }
+    }
+    for cache in &mut effective.caches {
+        if settings.roots.iter().any(|r| cache.path.starts_with(r)) {
+            cache.enabled = true;
+        }
+    }
+    effective
+}
+
+pub fn scope_signature(settings: &Settings) -> String {
+    let settings = effective_settings(settings);
+    let mut roots = vec![];
+    for p in &settings.roots {
+        if platform::local_path(p) && platform::plain_metadata(p).is_ok_and(|m| m.is_dir()) {
+            let p = platform::normalized(p);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    let caches: Vec<_> = settings
+        .caches
+        .iter()
+        .filter(|c| c.enabled)
+        .map(|c| platform::normalized(&c.path))
+        .collect();
+    let excluded: Vec<_> = settings
+        .excluded
+        .iter()
+        .map(|p| platform::normalized(p))
+        .collect();
+    serde_json::to_string(&(roots, caches, excluded, 5u32)).unwrap_or_default()
+}
+
 pub fn scan(
     settings: &Settings,
     cancel: Arc<AtomicBool>,
@@ -644,17 +683,7 @@ pub fn scan(
         report.finished = now();
         return report;
     }
-    let mut effective = settings.clone();
-    for cache in catalog::available_caches() {
-        if !effective.caches.iter().any(|c| c.path == cache.path) {
-            effective.caches.push(cache);
-        }
-    }
-    for cache in &mut effective.caches {
-        if settings.roots.iter().any(|r| cache.path.starts_with(r)) {
-            cache.enabled = true;
-        }
-    }
+    let effective = effective_settings(settings);
     let settings = &effective;
     let mut roots = vec![];
     let mut queue = VecDeque::new();
@@ -691,7 +720,7 @@ pub fn scan(
         .filter(|c| c.enabled)
         .map(|c| platform::normalized(&c.path))
         .collect();
-    report.scope = serde_json::to_string(&(roots.clone(), caches.clone(), excluded.clone(), 4u32))
+    report.scope = serde_json::to_string(&(roots.clone(), caches.clone(), excluded.clone(), 5u32))
         .unwrap_or_default();
     let mut discovered_caches = vec![];
     let mut output_boundaries = HashSet::new();
@@ -954,6 +983,7 @@ pub fn scan(
         }
     }
     relate_projects(&mut report.projects);
+    crate::project_context::resolve_members(&mut report.projects);
     // A Cargo workspace's members use the workspace output unless an explicit config overrides it.
     for project in report.projects.clone() {
         let workspace = project
@@ -1133,9 +1163,117 @@ pub fn scan(
         },
     );
     crate::analysis::enrich(&mut report, settings, &cancel);
+    emit(
+        sender,
+        ScanEvent::Progress {
+            phase: "Git-файлы, зависимости и процессы",
+            current: PathBuf::new(),
+            files: metrics.files.load(Ordering::Relaxed),
+        },
+    );
+    crate::readiness::audit_with_progress(&mut report, &cancel, |path, phase| {
+        emit(
+            sender,
+            ScanEvent::Progress {
+                phase,
+                current: path.into(),
+                files: metrics.files.load(Ordering::Relaxed),
+            },
+        );
+    });
     report.visited_files = metrics.files.load(Ordering::Relaxed);
     report.unique_resource_bytes = metrics.unique_bytes.load(Ordering::Relaxed);
     report.identity_unknown = metrics.unknown.load(Ordering::Relaxed);
+    report.cancelled = cancel.load(Ordering::Relaxed);
+    report.finished = now();
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report
+}
+
+pub fn refresh_resources(
+    settings: &Settings,
+    previous: &ScanReport,
+    ids: &[String],
+    cancel: Arc<AtomicBool>,
+    sender: Option<&SyncSender<ScanEvent>>,
+) -> ScanReport {
+    let started = Instant::now();
+    let effective = effective_settings(settings);
+    let settings = &effective;
+    let mut report = previous.clone();
+    report.scope = scope_signature(settings);
+    report.started = now();
+    report.finished = 0;
+    report.cancelled = false;
+    report.refreshed_resources = ids.to_vec();
+    let boundaries: HashSet<PathBuf> = report
+        .projects
+        .iter()
+        .map(|p| p.path.clone())
+        .chain(report.resources.iter().map(|r| r.path.clone()))
+        .collect();
+    let excluded: Vec<_> = settings
+        .excluded
+        .iter()
+        .map(|p| platform::normalized(p))
+        .collect();
+    let metrics = Metrics {
+        files: AtomicU64::new(0),
+        unique_bytes: AtomicU64::new(0),
+        unknown: AtomicU64::new(0),
+        identities: Mutex::new(HashSet::new()),
+    };
+    for resource in report.resources.iter_mut().filter(|r| ids.contains(&r.id)) {
+        let allowed = settings
+            .roots
+            .iter()
+            .chain(
+                settings
+                    .caches
+                    .iter()
+                    .filter(|c| c.enabled)
+                    .map(|c| &c.path),
+            )
+            .map(|p| platform::normalized(p))
+            .any(|p| resource.path.starts_with(p));
+        resource.in_scope = allowed && !excluded.iter().any(|p| resource.path.starts_with(p));
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        resource.measurement =
+            if resource.in_scope && platform::stable_id(&resource.path) == resource.id {
+                measure(
+                    &resource.path,
+                    false,
+                    &excluded,
+                    &boundaries,
+                    &cancel,
+                    &metrics,
+                    sender,
+                )
+            } else {
+                Measurement {
+                    errors: 1,
+                    measured: true,
+                    measured_at: now(),
+                    ..Default::default()
+                }
+            };
+        emit(sender, ScanEvent::Resource(resource.clone()));
+    }
+    // The global unique total would require enumerating every resource again.
+    report.warnings.retain(|w| !w.starts_with("Быстрый замер:"));
+    report.warnings.push("Быстрый замер: обновлены только выбранные ресурсы; общий уникальный итог и граф относятся к последнему полному проходу".into());
+    crate::readiness::audit_with_progress(&mut report, &cancel, |path, phase| {
+        emit(
+            sender,
+            ScanEvent::Progress {
+                phase,
+                current: path.into(),
+                files: metrics.files.load(Ordering::Relaxed),
+            },
+        );
+    });
     report.cancelled = cancel.load(Ordering::Relaxed);
     report.finished = now();
     report.elapsed_ms = started.elapsed().as_millis() as u64;

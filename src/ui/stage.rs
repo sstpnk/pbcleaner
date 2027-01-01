@@ -29,7 +29,7 @@ impl App {
                     ui.strong(bytes(size));
                 });
                 ui.label(format!(
-                    "{} пакетов · {} рабочих копий · каждый ресурс учтён в проекте один раз",
+                    "{} пакетов · {} корней/рабочих копий · каждый ресурс учтён в проекте один раз",
                     group.members.len(),
                     group.working_copies.len()
                 ));
@@ -105,6 +105,10 @@ impl App {
                     }
                 });
             ui.checkbox(&mut self.with_resources, "С ресурсами");
+            ui.checkbox(
+                &mut self.include_auxiliary,
+                "Примеры / сторонние / установленные",
+            );
             ui.checkbox(&mut self.protected_only, "Защищённые");
             ui.checkbox(&mut self.old_only, "Давно не менялись");
             ui.checkbox(&mut self.largest_first, "Сначала большие");
@@ -118,6 +122,37 @@ impl App {
             ))
             .color(muted(ui)),
         );
+        let examples = self
+            .report
+            .analysis
+            .contexts
+            .iter()
+            .filter(|c| {
+                project_context::role(&self.report, &self.settings, &c.project)
+                    == ProjectRole::Example
+            })
+            .count();
+        let vendor = self
+            .report
+            .analysis
+            .contexts
+            .iter()
+            .filter(|c| {
+                project_context::role(&self.report, &self.settings, &c.project)
+                    == ProjectRole::Vendored
+            })
+            .count();
+        let installed = self
+            .report
+            .analysis
+            .contexts
+            .iter()
+            .filter(|c| {
+                project_context::role(&self.report, &self.settings, &c.project)
+                    == ProjectRole::Installed
+            })
+            .count();
+        ui.label(RichText::new(format!("Назначение пакетов: примеры {examples} · сторонние {vendor} · установленные {installed}. Они доступны через фильтр выше.")).small().color(muted(ui)));
         ui.add_space(10.0);
         let mut groups = self.report.analysis.groups.clone();
         if groups.is_empty() {
@@ -153,6 +188,13 @@ impl App {
             .id_salt("project-tree")
             .show(ui, |ui| {
                 for group in groups {
+                    if !self.include_auxiliary
+                        && group.working_copies.iter().all(|id| {
+                            project_context::role(&self.report, &self.settings, id).auxiliary()
+                        })
+                    {
+                        continue;
+                    }
                     if self.with_resources
                         && !self.report.resources.iter().any(|r| {
                             r.owners
@@ -173,10 +215,13 @@ impl App {
                     let matches: BTreeSet<String> = members
                         .iter()
                         .filter(|p| {
-                            (query.is_empty()
-                                || format!("{} {}", p.name, p.path.display())
-                                    .to_lowercase()
-                                    .contains(&query))
+                            (self.include_auxiliary
+                                || !project_context::role(&self.report, &self.settings, &p.id)
+                                    .auxiliary())
+                                && (query.is_empty()
+                                    || format!("{} {}", p.name, p.path.display())
+                                        .to_lowercase()
+                                        .contains(&query))
                                 && (self.ecosystem == "Все"
                                     || p.ecosystems.contains(&self.ecosystem))
                                 && (!self.protected_only
@@ -246,7 +291,7 @@ impl App {
                                     if project.git_common_dir.is_some() {
                                         "Рабочая копия Git"
                                     } else {
-                                        "Корень workspace / проект без Git"
+                                        "Корень проекта / манифест"
                                     },
                                 );
                                 ui.indent(("modules", root), |ui| {
@@ -254,7 +299,8 @@ impl App {
                                         .iter()
                                         .filter(|p| {
                                             p.id != *root
-                                                && p.path.starts_with(&project.path)
+                                                && (p.path.starts_with(&project.path)
+                                                    || group.working_copies.len() == 1)
                                                 && matches.contains(&p.id)
                                         })
                                         .collect();
@@ -321,6 +367,13 @@ impl App {
                     .small()
                     .color(muted(ui)),
             );
+            ui.label(
+                RichText::new(
+                    project_context::role(&self.report, &self.settings, &project.id).label(),
+                )
+                .small()
+                .color(muted(ui)),
+            );
             ui.add_space(6.0);
         });
     }
@@ -361,7 +414,7 @@ impl App {
         }
     }
 
-    fn node_name(&self, id: &str) -> String {
+    pub(super) fn node_name(&self, id: &str) -> String {
         self.report
             .projects
             .iter()
@@ -377,7 +430,7 @@ impl App {
             .unwrap_or_else(|| id.trim_start_matches("path:").to_string())
     }
 
-    fn navigate(&mut self, id: &str) {
+    pub(super) fn navigate(&mut self, id: &str) {
         if self.report.projects.iter().any(|p| p.id == id) {
             self.selected_project = Some(id.into());
             self.page = Page::Projects;
@@ -667,9 +720,11 @@ impl App {
                 })
                 .map(|p| p.bytes)
                 .sum();
-            if r.protected(&self.settings) {
+            let assessment =
+                readiness::evaluate(&self.report, r, &self.settings, self.part_plan.get(&r.id));
+            if assessment.level == Readiness::Excluded {
                 protected += amount;
-            } else if !r.measurement.complete || r.kind == ResourceKind::Unverified {
+            } else if assessment.level == Readiness::Review {
                 uncertain += amount;
             } else {
                 selected += amount;
@@ -680,12 +735,12 @@ impl App {
         }
         card(ui, |ui| {
             ui.strong(format!(
-                "Выбрано частей: {} · защищено: {} · непроверено: {}",
+                "Выбрано частей: {} · исключено: {} · нужна проверка: {}",
                 bytes(selected),
                 bytes(protected),
                 bytes(uncertain)
             ));
-            ui.label("Объёмы логические, hard links между выбранными частями могут повторяться. Защищённые ресурсы показываются отдельно.");
+            ui.label("Объёмы логические, hard links между выбранными частями могут повторяться. Исключённые из рекомендаций и требующие проверки части показаны отдельно.");
             ui.label(format!(
                 "Затрагивает {} проектов/пакетов с учётом обратных локальных зависимостей",
                 affected.len()
@@ -707,10 +762,17 @@ impl App {
         if self.running {
             return;
         }
+        if self.settings.alerts_paused_until > now() {
+            ui.label(format!(
+                "Сигналы на паузе до {}",
+                date(Some(self.settings.alerts_paused_until))
+            ));
+            return;
+        }
         let limit = self.settings.budget_gib.saturating_mul(1024 * 1024 * 1024);
         if limit > 0 && self.report.unique_resource_bytes > limit {
             ui.colored_label(
-                AMBER,
+                warning_color(ui),
                 format!(
                     "Общий бюджет превышен: {} / {}",
                     bytes(self.report.unique_resource_bytes),
@@ -718,36 +780,24 @@ impl App {
                 ),
             );
         }
-        let growth = self
-            .previous
-            .as_ref()
-            .map(|p| analysis::growth(&self.report, p))
-            .unwrap_or_default();
-        let rising = growth
-            .iter()
-            .filter(|g| {
-                g.delta >= self.settings.growth_alert_mib as i128 * 1024 * 1024 && g.delta > 0
-            })
-            .count();
-        let exceeded = self
-            .report
-            .resources
-            .iter()
-            .filter(|r| {
-                self.settings
-                    .resource_budgets
-                    .get(&r.id)
-                    .is_some_and(|b| r.measurement.logical_bytes > *b)
-            })
-            .count();
-        if rising + exceeded > 0
+        let signals = insights::recommendations(
+            &self.report,
+            &self.settings,
+            &self.timeline,
+            self.viewed_snapshot,
+        )
+        .iter()
+        .filter(|i| {
+            (i.key.starts_with("growth:") || i.key.starts_with("budget:"))
+                && insights::signal_visible(&self.settings, i)
+        })
+        .count();
+        if signals > 0
             && ui
-                .link(format!(
-                    "Быстро растут: {rising} · превышен бюджет ресурса: {exceeded} →"
-                ))
+                .link(format!("Сигналы роста / бюджетов: {signals} →"))
                 .clicked()
         {
-            self.page = Page::Growth;
+            self.page = Page::Decisions;
         }
         if self.report.is_partial()
             && ui
@@ -759,95 +809,7 @@ impl App {
     }
 
     pub(super) fn growth_page(&mut self, ui: &mut egui::Ui) {
-        ui.label("Сравниваются только два завершённых замера одного физического ресурса, одной области и версии правил. Неполные замеры не превращаются в нулевой размер.");
-        ui.add_space(10.0);
-        let mut changed = false;
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Общий бюджет, ГиБ (0 — выключен)");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.settings.budget_gib).range(0..=1_000_000))
-                    .changed();
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Сигнал прироста за проверку, МиБ");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.settings.growth_alert_mib)
-                            .range(1..=1_000_000),
-                    )
-                    .changed();
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Повторять через минут (0 — вручную)");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.settings.rescan_minutes).range(0..=10080))
-                    .changed();
-            });
-            ui.label(RichText::new("Автопроверка работает только пока открыто приложение. Предупреждения отображаются здесь; очистка не запускается. Для отдельного ресурса бюджет задаётся в его карточке.").small().color(muted(ui)));
-        });
-        if changed {
-            self.last_scan = std::time::Instant::now();
-            self.persist();
-        }
-        ui.add_space(12.0);
-        self.alerts(ui);
-        if let Some(previous) = self.previous.clone() {
-            ui.label(format!("Сравнение с {}", date(Some(previous.finished))));
-            let mut growth = analysis::growth(&self.report, &previous);
-            if growth.is_empty() {
-                ui.colored_label(warning_color(ui), "Сопоставимых замеров пока нет: нужна повторная проверка той же области. Частичные ресурсы исключаются.");
-            }
-            growth.sort_by_key(|g| std::cmp::Reverse(g.delta));
-            for g in growth {
-                card(ui, |ui| {
-                    if ui.link(self.node_name(&g.id)).clicked() {
-                        self.navigate(&g.id);
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("{} → {}", bytes(g.previous), bytes(g.current)));
-                        ui.colored_label(
-                            if g.delta > 0 { AMBER } else { ACCENT },
-                            format!(
-                                "{}{}",
-                                if g.delta >= 0 { "+" } else { "−" },
-                                bytes(g.delta.unsigned_abs().min(u64::MAX as u128) as u64)
-                            ),
-                        );
-                    });
-                    let fraction = if g.current.max(g.previous) == 0 {
-                        0.0
-                    } else {
-                        g.current as f32 / g.current.max(g.previous) as f32
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_width(ui.available_width())
-                            .text("Текущий объём относительно большего замера"),
-                    );
-                });
-                ui.add_space(6.0);
-            }
-            let old: BTreeSet<_> = previous.resources.iter().map(|r| &r.id).collect();
-            let new = self
-                .report
-                .resources
-                .iter()
-                .filter(|r| !old.contains(&r.id))
-                .count();
-            let absent = previous
-                .resources
-                .iter()
-                .filter(|r| !self.report.resources.iter().any(|c| c.id == r.id))
-                .count();
-            ui.label(format!("Новые в индексе: {new} · отсутствуют в текущем индексе: {absent}. Отсутствие не считается освобождённым местом."));
-        } else {
-            empty(
-                ui,
-                "Нужны два замера",
-                "Повторите сканирование выбранных дисков; затем появятся прирост и уменьшение по ресурсам.",
-            );
-        }
+        self.growth_dashboard(ui);
     }
 
     pub(super) fn coverage_page(&mut self, ui: &mut egui::Ui) {
@@ -936,6 +898,7 @@ impl App {
                 Ok(report) => {
                     self.previous = store.baseline_before(&report, id).ok().flatten();
                     self.report = report;
+                    self.viewed_snapshot = Some(id);
                     self.plan.clear();
                     self.part_plan.clear();
                     self.selected_project = None;

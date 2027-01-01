@@ -24,6 +24,7 @@ pub struct HistoryEntry {
     pub bytes: u64,
     pub status: String,
     pub elapsed_ms: u64,
+    pub mode: String,
 }
 
 impl Store {
@@ -132,6 +133,14 @@ impl Store {
             let report: ScanReport = serde_json::from_str(&json).map_err(|e| e.to_string())?;
             history.push(HistoryEntry {
                 id,
+                mode: if report.refreshed_resources.is_empty() {
+                    "Полный проход".into()
+                } else {
+                    format!(
+                        "Быстрый замер: {} ресурсов",
+                        report.refreshed_resources.len()
+                    )
+                },
                 started: report.started,
                 projects: report.projects.len(),
                 resources: report.resources.len(),
@@ -148,6 +157,23 @@ impl Store {
             });
         }
         Ok(history)
+    }
+
+    pub fn timeline(&self) -> Result<Vec<crate::insights::Snapshot>, String> {
+        let mut query = self
+            .connection
+            .prepare("SELECT id,report FROM scans ORDER BY id DESC LIMIT 31")
+            .map_err(|e| e.to_string())?;
+        let rows = query
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut result = vec![];
+        for row in rows {
+            let (id, json) = row.map_err(|e| e.to_string())?;
+            let report: ScanReport = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            result.push(crate::insights::Snapshot::from_report(id, &report));
+        }
+        Ok(result)
     }
 
     pub fn load(&self, id: i64) -> Result<ScanReport, String> {

@@ -11,7 +11,7 @@ try {
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $metadataText = & cargo metadata --format-version 1 --locked --offline
     if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
-    $metadata = $metadataText | ConvertFrom-Json
+    $metadata = $metadataText | ConvertFrom-Json -AsHashtable
     $notices = [System.Text.StringBuilder]::new()
     [void]$notices.AppendLine('Dependency license notices for pbcleaner 0.1.0. Includes resolved build/test and other-target dependencies for completeness.')
     foreach ($package in ($metadata.packages | Sort-Object name,version)) {
@@ -32,8 +32,8 @@ try {
     Copy-Item -LiteralPath 'target/release/pbcleaner.exe' -Destination (Join-Path $dist 'pbcleaner-0.1.0.exe') -Force
     Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.md' -Destination $dist -Force
     Copy-Item -LiteralPath 'licenses/UPSTREAM_DEPENDENCY_LICENSES.txt' -Destination $dist -Force
-    Copy-Item -LiteralPath 'docs/STAGE2.md' -Destination (Join-Path $dist 'RELEASE-NOTES.md') -Force
-    Copy-Item -LiteralPath 'docs/VALIDATION-STAGE2.md' -Destination (Join-Path $dist 'VALIDATION.md') -Force
+    Copy-Item -LiteralPath 'docs/STAGE3.md' -Destination (Join-Path $dist 'RELEASE-NOTES.md') -Force
+    Copy-Item -LiteralPath 'docs/VALIDATION-STAGE3.md' -Destination (Join-Path $dist 'VALIDATION.md') -Force
     [System.IO.File]::WriteAllText((Join-Path $dist 'README.txt'), "pbcleaner 0.1.0, Windows x64, read-only.`r`nОткройте pbcleaner-0.1.0.exe, выберите диски и нажмите Сканировать.`r`nУдаления нет. История и настройки: %LOCALAPPDATA%\pbcleaner.`r`nПолная глубина; пропуски видны в Области проверки. Бюджеты и сравнение: Рост и бюджеты.`r`nGit необязателен: без установленного Git его состояние будет неизвестным.`r`n")
     $digest = (Get-FileHash -LiteralPath (Join-Path $dist 'pbcleaner-0.1.0.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
     [System.IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), "$digest  pbcleaner-0.1.0.exe`n")

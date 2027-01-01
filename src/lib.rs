@@ -1,6 +1,9 @@
 pub mod analysis;
 pub mod catalog;
+pub mod insights;
 pub mod model;
 pub mod platform;
+pub mod project_context;
+pub mod readiness;
 pub mod scanner;
 pub mod storage;

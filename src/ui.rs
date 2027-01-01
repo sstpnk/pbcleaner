@@ -1,4 +1,5 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
+mod decisions;
 mod stage;
 use pbcleaner::analysis;
 use pbcleaner::{
@@ -8,6 +9,7 @@ use pbcleaner::{
     scanner::{self, ScanEvent},
     storage::{HistoryEntry, Store},
 };
+use pbcleaner::{insights, project_context, readiness};
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -54,6 +56,7 @@ enum Page {
     Settings,
     Growth,
     Coverage,
+    Decisions,
 }
 #[derive(Clone, Copy)]
 enum FolderPurpose {
@@ -100,6 +103,13 @@ struct App {
     accessibility: bool,
     part_plan: std::collections::BTreeMap<String, BTreeSet<String>>,
     last_scan: std::time::Instant,
+    timeline: Vec<insights::Snapshot>,
+    viewed_snapshot: Option<i64>,
+    include_auxiliary: bool,
+    decision_level: usize,
+    decision_page: usize,
+    decision_query: String,
+    refresh_selection: BTreeSet<String>,
 }
 
 impl App {
@@ -179,6 +189,14 @@ impl App {
                         .and_then(|r| s.baseline_before(r, entry.id).ok().flatten())
                 })
         });
+        let timeline = store
+            .as_ref()
+            .and_then(|s| s.timeline().ok())
+            .unwrap_or_default();
+        let viewed_snapshot = history
+            .iter()
+            .find(|e| e.status != "Отменено")
+            .map(|e| e.id);
         Self {
             settings,
             store,
@@ -213,6 +231,13 @@ impl App {
             accessibility,
             part_plan: Default::default(),
             last_scan: std::time::Instant::now(),
+            timeline,
+            viewed_snapshot,
+            include_auxiliary: false,
+            decision_level: 0,
+            decision_page: 0,
+            decision_query: String::new(),
+            refresh_selection: BTreeSet::new(),
         }
     }
 
@@ -253,6 +278,7 @@ impl App {
         self.report = ScanReport::default();
         self.plan.clear();
         self.part_plan.clear();
+        self.refresh_selection.clear();
         self.running = true;
         self.files = 0;
         self.phase = "Поиск проектов".into();
@@ -345,6 +371,12 @@ impl App {
                             Err(e) => self.message = Some((e, true)),
                         }
                     }
+                    self.timeline = self
+                        .store
+                        .as_ref()
+                        .and_then(|s| s.timeline().ok())
+                        .unwrap_or_default();
+                    self.viewed_snapshot = self.history.first().map(|e| e.id);
                     self.report = report;
                     self.scan_receiver = None;
                 }
@@ -470,39 +502,47 @@ impl App {
                         .color(muted(ui)),
                 );
                 ui.add_space(18.0);
-                for (page, label, caption) in [
-                    (Page::Overview, "Обзор", "Объём и состояние"),
-                    (Page::Projects, "Проекты", "Рабочие копии и сборки"),
-                    (Page::Caches, "Ресурсы и кэши", "Связанные и без владельца"),
-                    (Page::Growth, "Рост и бюджеты", "Сравнение проверок"),
-                    (Page::Coverage, "Область проверки", "Диски и пропуски"),
-                    (Page::Plan, "Предпросмотр", "Последствия очистки"),
-                    (Page::History, "Журнал", "История проверок"),
-                    (Page::Settings, "Настройки", "Область и исключения"),
-                ] {
-                    let selected = self.page == page;
-                    let response = ui.add_sized(
-                        [154.0, 34.0],
-                        egui::Button::new(RichText::new(label).size(15.0).color(if selected {
-                            Color32::WHITE
-                        } else if self.settings.dark_mode {
-                            Color32::LIGHT_GRAY
-                        } else {
-                            Color32::from_rgb(44, 62, 70)
-                        }))
-                        .fill(if selected {
-                            ACCENT
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .corner_radius(6),
-                    );
-                    if response.clicked() {
-                        self.page = page;
-                    }
-                    ui.label(RichText::new(caption).size(10.0).color(muted(ui)));
-                    ui.add_space(6.0);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("navigation_pages")
+                    .max_height((ui.available_height() - 76.0).max(100.0))
+                    .show(ui, |ui| {
+                        for (page, label, caption) in [
+                            (Page::Overview, "Обзор", "Объём и состояние"),
+                            (Page::Decisions, "Рекомендации", "Причины и ограничения"),
+                            (Page::Projects, "Проекты", "Рабочие копии и сборки"),
+                            (Page::Caches, "Ресурсы и кэши", "Связанные и без владельца"),
+                            (Page::Growth, "Рост и бюджеты", "Сравнение проверок"),
+                            (Page::Coverage, "Область проверки", "Диски и пропуски"),
+                            (Page::Plan, "Предпросмотр", "Последствия очистки"),
+                            (Page::History, "Журнал", "История проверок"),
+                            (Page::Settings, "Настройки", "Область и исключения"),
+                        ] {
+                            let selected = self.page == page;
+                            let response = ui.add_sized(
+                                [154.0, 34.0],
+                                egui::Button::new(RichText::new(label).size(15.0).color(
+                                    if selected {
+                                        Color32::WHITE
+                                    } else if self.settings.dark_mode {
+                                        Color32::LIGHT_GRAY
+                                    } else {
+                                        Color32::from_rgb(44, 62, 70)
+                                    },
+                                ))
+                                .fill(if selected {
+                                    ACCENT
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .corner_radius(6),
+                            );
+                            if response.clicked() {
+                                self.page = page;
+                            }
+                            ui.label(RichText::new(caption).size(10.0).color(muted(ui)));
+                            ui.add_space(6.0);
+                        }
+                    });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
                         RichText::new(format!("v{} · Windows", env!("CARGO_PKG_VERSION")))
@@ -535,6 +575,7 @@ impl App {
                             Page::Caches => "Ресурсы и кэши",
                             Page::Growth => "Рост и бюджеты",
                             Page::Coverage => "Область проверки",
+                            Page::Decisions => "Рекомендации",
                             Page::Plan => "Предпросмотр последствий",
                             Page::History => "Журнал проверок",
                             Page::Settings => "Настройки",
@@ -706,6 +747,13 @@ impl App {
             }
         });
         self.alerts(ui);
+        if !self.report.refreshed_resources.is_empty() {
+            ui.colored_label(warning_color(ui), "Общий уникальный итог относится к последнему полному проходу; быстрый замер обновил выбранные ресурсы.");
+        }
+        if ui.button("Открыть рекомендации и ограничения →").clicked()
+        {
+            self.page = Page::Decisions;
+        }
         ui.add_space(22.0);
         ui.horizontal(|ui| {
             ui.heading("На что обратить внимание");
@@ -797,6 +845,7 @@ impl App {
                 }
             });
             ui.separator();
+            self.project_context_controls(ui, &project);
             match self.detail_tab {
                 0 => {
                     ui.label(format!(
@@ -883,6 +932,7 @@ impl App {
                 .strong(),
             );
             measurement_status(ui, &resource.measurement);
+            self.assessment_panel(ui, resource);
             ui.collapsing("Пропуски внутри ресурса", |ui| {
                 for issue in &resource.measurement.issues {
                     ui.label(format!("{}: {}", issue.path.display(), issue.reason));
@@ -906,6 +956,7 @@ impl App {
             self.relations(ui, &resource.id);
             self.manual_binding(ui, resource);
             self.resource_budget(ui, resource);
+            self.resource_timeline(ui, resource);
             if !resource.measurement.review_paths.is_empty() {
                 ui.label(
                     RichText::new("Есть файлы, требующие отдельной проверки:")
@@ -1006,6 +1057,7 @@ impl App {
                         &entry.status,
                     );
                 });
+                ui.label(&entry.mode);
                 ui.label(format!(
                     "Проекты: {} · ресурсы: {} · {} · {:.1} с",
                     entry.projects,
@@ -1235,7 +1287,7 @@ impl eframe::App for App {
             }
             if self.page == Page::Projects { self.projects_tree(ui); }
             else { egui::ScrollArea::vertical().id_salt("main_scroll").show(ui, |ui| {
-                match self.page { Page::Overview => self.overview(ui), Page::Caches => self.resources_page(ui), Page::Growth => self.growth_page(ui), Page::Coverage => self.coverage_page(ui), Page::Plan => self.preview(ui), Page::History => self.history_page(ui), Page::Settings => self.settings_page(ui), Page::Projects => {} }
+                match self.page { Page::Overview => self.overview(ui), Page::Caches => self.resources_page(ui), Page::Growth => self.growth_page(ui), Page::Coverage => self.coverage_page(ui), Page::Decisions => self.decisions_page(ui), Page::Plan => self.preview(ui), Page::History => self.history_page(ui), Page::Settings => self.settings_page(ui), Page::Projects => {} }
             }); }
         });
         if self.settings.rescan_minutes > 0 && !self.settings.roots.is_empty() {

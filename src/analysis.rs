@@ -17,7 +17,7 @@ pub const FINAL: &str = "Готовые артефакты";
 pub const SENSITIVE: &str = "Требует сохранения / проверки";
 pub const OTHER: &str = "Остальное содержимое";
 
-fn gradle_without_comments(text: &str) -> String {
+pub(crate) fn gradle_without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut quote = None;
@@ -152,6 +152,7 @@ pub fn private_tree(path: &Path) -> bool {
 }
 
 pub fn prepare(project: &mut Project) {
+    crate::project_context::prepare_cargo(project);
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?:project|includeBuild)\s*\(\s*["']([^"'$]+)["']"#).unwrap()
     });
@@ -299,7 +300,25 @@ fn logical_root<'a>(p: &'a Project, projects: &'a [Project]) -> &'a Project {
         }
         root = parent;
     }
-    root
+    projects
+        .iter()
+        .filter(|a| root.path.starts_with(&a.path) && a.git_common_dir.is_none())
+        .filter(|a| {
+            !a.workspace_patterns
+                .iter()
+                .filter_map(|s| s.strip_prefix('!'))
+                .any(|pattern| {
+                    let relative = root
+                        .path
+                        .strip_prefix(&a.path)
+                        .unwrap_or(Path::new(""))
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    glob::Pattern::new(pattern).is_ok_and(|g| g.matches(&relative))
+                })
+        })
+        .min_by_key(|a| a.path.components().count())
+        .unwrap_or(root)
 }
 
 #[derive(Clone, Debug)]
@@ -503,6 +522,21 @@ fn lock_packages(project: &Project) -> (LockState, Vec<Package>) {
                 break;
             }
         }
+    }
+    let catalog = crate::project_context::gradle_catalog_packages(project);
+    if let Some((_, _, source)) = catalog.first() {
+        if packages.is_empty() {
+            state.path = source.clone();
+        }
+        packages.extend(catalog.into_iter().map(|(name, version, _)| Package {
+            name,
+            version,
+            registry: String::new(),
+            integrity: String::new(),
+        }));
+        state.parsed = true;
+        state.packages = packages.len();
+        state.message = "Статические объявления Gradle и использованные aliases/bundles version catalog; resolved graph и транзитивные версии неизвестны.".into();
     }
     (state, packages)
 }
@@ -758,7 +792,7 @@ fn cache_match(resource: &Resource, package: &Package, cargo: Option<&BTreeSet<S
     }
 }
 
-fn git_executable() -> Option<PathBuf> {
+pub(crate) fn git_executable() -> Option<PathBuf> {
     let mut candidates = vec![];
     for base in [
         std::env::var_os("ProgramFiles"),
@@ -779,7 +813,7 @@ fn git_executable() -> Option<PathBuf> {
         .find(|p| platform::plain_metadata(p).is_ok_and(|m| m.is_file()))
 }
 
-fn git_read(
+pub(crate) fn git_read(
     exe: &Path,
     path: &Path,
     args: &[&str],
@@ -1149,6 +1183,7 @@ pub fn enrich(report: &mut ScanReport, settings: &Settings, cancel: &AtomicBool)
             }
         }
     }
+    crate::project_context::finish(report);
     // Protect shared resources through owners' repository/workspace ancestors as well.
     for r in &mut report.resources {
         for owner in r.owners.iter().chain(&r.potential_consumers) {
@@ -1272,7 +1307,12 @@ pub fn growth(current: &ScanReport, previous: &ScanReport) -> Vec<Growth> {
     current
         .resources
         .iter()
-        .filter(|r| r.measurement.measured && r.measurement.complete)
+        .filter(|r| {
+            r.measurement.measured
+                && r.measurement.complete
+                && (current.refreshed_resources.is_empty()
+                    || current.refreshed_resources.contains(&r.id))
+        })
         .filter_map(|r| {
             let p = previous
                 .resources
